@@ -13,6 +13,7 @@ env/
 
 uploads/*
 !uploads/.gitkeep
+backend/data/
 
 .streamlit/secrets.toml
 
