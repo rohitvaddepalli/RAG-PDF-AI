@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, Menu, X } from 'lucide-react';
 import Sidebar from './components/Sidebar';
 import ChatSection from './components/ChatSection';
@@ -24,7 +24,11 @@ export default function App() {
   const [isUploading, setIsUploading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState(null);
   const [viewerState, setViewerState] = useState(null);
+  const [jumpKey, setJumpKey] = useState(0);
+  const [streamResetToken, setStreamResetToken] = useState(0);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+
+  const selectConvSeqRef = useRef(0);
 
   const refreshDocuments = useCallback(async () => {
     try {
@@ -163,6 +167,8 @@ export default function App() {
   };
 
   const handleNewChat = () => {
+    selectConvSeqRef.current += 1;
+    setStreamResetToken((t) => t + 1);
     setActiveConversationId(null);
     setMessages([]);
     setWorkspaceError(null);
@@ -171,21 +177,30 @@ export default function App() {
 
   const handleSelectConversation = async (convId) => {
     setWorkspaceError(null);
+    setStreamResetToken((t) => t + 1);
+    const reqSeq = ++selectConvSeqRef.current;
     try {
       const detail = await getConversation(convId);
+      if (reqSeq !== selectConvSeqRef.current) return;
       setActiveConversationId(convId);
       setMessages(Array.isArray(detail?.messages) ? detail.messages : []);
 
-      if (detail?.document_scope === 'all') {
+      const scope = detail?.document_scope;
+      if (
+        scope === 'all' ||
+        scope === '__all__' ||
+        (typeof scope === 'string' && scope.includes(','))
+      ) {
         setSelectedScope('all');
       } else if (
-        detail?.document_scope &&
-        documents.some((doc) => doc.document_id === detail.document_scope)
+        scope &&
+        documents.some((doc) => doc.document_id === scope)
       ) {
-        setSelectedScope(detail.document_scope);
+        setSelectedScope(scope);
       }
       setIsMobileSidebarOpen(false);
     } catch (err) {
+      if (reqSeq !== selectConvSeqRef.current) return;
       setWorkspaceError(err?.message || 'Failed to load conversation.');
     }
   };
@@ -198,6 +213,8 @@ export default function App() {
         prev.filter((conv) => (conv.id ?? conv.conversation_id) !== convId),
       );
       if (activeConversationId === convId) {
+        selectConvSeqRef.current += 1;
+        setStreamResetToken((t) => t + 1);
         setActiveConversationId(null);
         setMessages([]);
       }
@@ -222,6 +239,7 @@ export default function App() {
     if (!resolvedDocId) return;
 
     const matchedDoc = documents.find((d) => d.document_id === resolvedDocId);
+    setJumpKey((k) => k + 1);
     setViewerState({
       documentId: resolvedDocId,
       fileName: fileName || matchedDoc?.file_name || 'Document.pdf',
@@ -303,6 +321,7 @@ export default function App() {
             documents={documents}
             conversationId={activeConversationId}
             messages={messages}
+            streamResetToken={streamResetToken}
             onMessagesChange={setMessages}
             onConversationCreated={handleConversationCreated}
             onCitationClick={handleCitationClick}
@@ -314,6 +333,7 @@ export default function App() {
             documentId={viewerState.documentId}
             fileName={viewerState.fileName}
             targetPage={viewerState.targetPage}
+            jumpKey={jumpKey}
             highlightText={viewerState.highlightText}
             onClose={() => setViewerState(null)}
           />

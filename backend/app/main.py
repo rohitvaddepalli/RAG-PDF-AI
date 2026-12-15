@@ -10,6 +10,7 @@ import uuid
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.models import (
@@ -112,51 +113,8 @@ async def health_check() -> HealthResponse:
     )
 
 
-@app.post(
-    "/api/upload",
-    response_model=UploadResponse,
-    status_code=status.HTTP_201_CREATED,
-    tags=["RAG Operations"],
-)
-async def upload_pdf(
-    file: UploadFile = File(...),
-    async_mode: bool = Query(False, alias="async"),
-):
-    """
-    Upload a PDF document. Small synchronous uploads are indexed immediately (201);
-    large or `async=true` uploads are queued in the background worker (202).
-    """
-    filename = file.filename or "uploaded.pdf"
-    content_type = file.content_type or ""
-    if not filename.lower().endswith(".pdf") and content_type != "application/pdf":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid file type. Only PDF files (.pdf) are supported.",
-        )
-
-    try:
-        pdf_bytes = await file.read()
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to read uploaded file: {str(e)}",
-        )
-
-    if len(pdf_bytes) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The uploaded PDF file is empty (0 bytes).",
-        )
-
-    if len(pdf_bytes) > settings.MAX_FILE_SIZE_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=(
-                f"File size exceeds the maximum allowed limit of "
-                f"{settings.MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
-            ),
-        )
-
+def _process_upload_sync(filename: str, pdf_bytes: bytes, async_mode: bool):
+    """Persist uploaded PDF bytes and run either synchronous or queued async ingestion."""
     doc_id = uuid.uuid4().hex
     pdf_dir = Path(settings.PDF_DIR)
     pdf_dir.mkdir(parents=True, exist_ok=True)
@@ -237,6 +195,54 @@ async def upload_pdf(
     )
 
 
+@app.post(
+    "/api/upload",
+    response_model=UploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["RAG Operations"],
+)
+async def upload_pdf(
+    file: UploadFile = File(...),
+    async_mode: bool = Query(False, alias="async"),
+):
+    """
+    Upload a PDF document. Small synchronous uploads are indexed immediately (201);
+    large or `async=true` uploads are queued in the background worker (202).
+    """
+    filename = file.filename or "uploaded.pdf"
+    content_type = file.content_type or ""
+    if not filename.lower().endswith(".pdf") and content_type != "application/pdf":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file type. Only PDF files (.pdf) are supported.",
+        )
+
+    try:
+        pdf_bytes = await file.read()
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to read uploaded file: {str(e)}",
+        )
+
+    if len(pdf_bytes) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The uploaded PDF file is empty (0 bytes).",
+        )
+
+    if len(pdf_bytes) > settings.MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=(
+                f"File size exceeds the maximum allowed limit of "
+                f"{settings.MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
+            ),
+        )
+
+    return await run_in_threadpool(_process_upload_sync, filename, pdf_bytes, async_mode)
+
+
 @app.get("/api/documents", response_model=List[DocumentInfo], tags=["Documents"])
 async def list_documents() -> List[DocumentInfo]:
     """List all uploaded documents ordered newest first."""
@@ -282,14 +288,23 @@ async def get_document_file(document_id: str) -> FileResponse:
 
 
 @app.delete("/api/documents/{document_id}", tags=["Documents"])
-async def delete_document(document_id: str) -> Dict[str, Any]:
-    """Delete a document, its indexed chunks, and its persisted PDF file."""
-    deleted = document_store.delete_document(document_id)
-    if not deleted:
+def delete_document(document_id: str) -> Dict[str, Any]:
+    """Delete a document, cancelling any active ingestion, its chunks, and its PDF file."""
+    doc = db_service.get_document(document_id)
+    if doc is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Document '{document_id}' not found.",
         )
+
+    finished = ingestion_service.cancel_document(document_id, timeout=2.0)
+    if not finished:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Document '{document_id}' is currently cancelling active ingestion. Please retry shortly.",
+        )
+
+    document_store.delete_document(document_id)
     pdf_path = Path(settings.PDF_DIR) / f"{document_id}.pdf"
     pdf_path.unlink(missing_ok=True)
     return {"deleted": True, "document_id": document_id}
@@ -475,7 +490,11 @@ def _prepare_ask_context(payload: AskRequest) -> Dict[str, Any]:
         )
 
     if is_overview:
-        summaries = db_service.get_section_summaries(document_ids=target_ids)
+        summary_cap = max(top_k, 4)
+        combined_cap = max(top_k, 6)
+        summaries = db_service.get_section_summaries(
+            document_ids=target_ids, limit=summary_cap
+        )
         summary_chunks = [
             {
                 "page": int(s["start_page"]),
@@ -486,9 +505,9 @@ def _prepare_ask_context(payload: AskRequest) -> Dict[str, Any]:
             }
             for s in summaries
             if s.get("summary")
-        ]
+        ][:summary_cap]
         if summary_chunks:
-            retrieved_chunks = summary_chunks + retrieved_chunks
+            retrieved_chunks = (summary_chunks + retrieved_chunks)[:combined_cap]
 
     if not retrieved_chunks:
         _persist_turn(conversation_id, cleaned_question, _FALLBACK_NOT_FOUND, [])
@@ -522,7 +541,7 @@ def _prepare_ask_context(payload: AskRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/ask", response_model=AskResponse, tags=["RAG Operations"])
-async def ask_question(payload: AskRequest) -> AskResponse:
+def ask_question(payload: AskRequest) -> AskResponse:
     """Search document chunks, check semantic cache, and return a grounded answer."""
     ctx = _prepare_ask_context(payload)
     if ctx["cached"] or ctx["fallback"]:
@@ -569,7 +588,7 @@ async def ask_question(payload: AskRequest) -> AskResponse:
 @app.post("/api/ask/stream", tags=["RAG Operations"])
 async def ask_question_stream(payload: AskRequest) -> StreamingResponse:
     """Stream grounded answer tokens over Server-Sent Events (SSE)."""
-    ctx = _prepare_ask_context(payload)
+    ctx = await run_in_threadpool(_prepare_ask_context, payload)
     conversation_id = ctx["conversation_id"]
     sources = ctx["sources"]
 

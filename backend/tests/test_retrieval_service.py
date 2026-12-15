@@ -266,3 +266,88 @@ def test_deleted_document_excluded_from_search(tmp_path):
     assert len(reloaded_remaining) == 1
     assert reloaded_remaining[0]["document_id"] == "doc2"
     db_reloaded.close()
+
+
+def test_calibrated_scores_for_rrf_and_raw_reranker_logits(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, name="calibrated")
+    chunks = [
+        {"page": 1, "text": "Calibrated XYZZY_CAL score test one.", "chunk_id": "c1"},
+        {"page": 2, "text": "Calibrated XYZZY_CAL score test two.", "chunk_id": "c2"},
+    ]
+    embs = np.array([[0.9, 0.4358899, 0.0], [0.7, 0.71414, 0.0]], dtype=np.float32)
+    store.add_document("doc_cal", chunks, embs, page_count=2, file_name="cal.pdf")
+
+    query_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    # Hybrid RRF without reranker should still return calibrated [0, 1] scores, not ~0.032
+    rrf_results = store.search(
+        "doc_cal",
+        query_vec,
+        query_text="XYZZY_CAL",
+        top_k=2,
+        threshold=0.2,
+        use_reranker=False,
+    )
+    assert len(rrf_results) == 2
+    assert all(0.5 <= r["score"] <= 1.0 for r in rrf_results)
+
+    # Raw unbounded CrossEncoder logits (outside [0, 1]) should be sigmoid-calibrated into (0, 1)
+    fake_model = MagicMock()
+    fake_model.predict.return_value = np.array([-4.0, 4.0], dtype=np.float32)
+    monkeypatch.setattr("app.services.retrieval_service.CrossEncoder", MagicMock(return_value=fake_model))
+    monkeypatch.setattr(settings, "ENABLE_RERANKER", True)
+
+    reranked = store.search(
+        "doc_cal",
+        query_vec,
+        query_text="XYZZY_CAL",
+        top_k=2,
+        threshold=0.2,
+        use_reranker=True,
+    )
+    assert len(reranked) == 2
+    assert reranked[0]["chunk_id"] == "c2"
+    assert 0.9 < reranked[0]["score"] < 1.0
+    assert 0.0 < reranked[1]["score"] < 0.1
+
+
+def test_scoped_dense_search_prefilters_and_deferred_save_index(tmp_path):
+    db_path = tmp_path / "scoped.db"
+    idx_dir = tmp_path / "scoped_hnsw"
+    db = DatabaseService(db_path=db_path)
+    store = DocumentStore(db=db, index_dir=idx_dir)
+    store.init_index()
+
+    db.create_document("doc_s1", "s1.pdf", page_count=1, status="processing")
+    db.create_document("doc_s2", "s2.pdf", page_count=1, status="processing")
+
+    store.add_chunks_batch(
+        "doc_s1",
+        [{"page": 1, "text": "Scoped alpha vector", "chunk_id": "s1_c1"}],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+        persist=False,
+    )
+    assert not (idx_dir / "vectors.npy").exists()
+
+    store.add_chunks_batch(
+        "doc_s2",
+        [{"page": 1, "text": "Scoped beta vector", "chunk_id": "s2_c1"}],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+        persist=False,
+    )
+    store.save_index()
+    assert (idx_dir / "vectors.npy").exists()
+
+    query_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    results = store.search(
+        None,
+        query_vec,
+        query_text="",
+        top_k=5,
+        threshold=0.2,
+        document_ids=["doc_s2"],
+        use_reranker=False,
+    )
+    assert len(results) == 1
+    assert results[0]["document_id"] == "doc_s2"
+    assert results[0]["chunk_id"] == "s2_c1"
+    db.close()

@@ -67,6 +67,7 @@ export default function PdfViewer({
   documentId,
   fileName = 'Document.pdf',
   targetPage = 1,
+  jumpKey = 0,
   highlightText = '',
   onClose,
 }) {
@@ -82,6 +83,8 @@ export default function PdfViewer({
   });
   const [pageNumber, setPageNumber] = useState(Math.max(1, targetPage || 1));
   const [prevTargetPage, setPrevTargetPage] = useState(targetPage);
+  const [prevJumpKey, setPrevJumpKey] = useState(jumpKey);
+  const [prevDocId, setPrevDocId] = useState(documentId);
   const [renderingPage, setRenderingPage] = useState(false);
   const [renderError, setRenderError] = useState(null);
   const [containerWidth, setContainerWidth] = useState(540);
@@ -93,8 +96,14 @@ export default function PdfViewer({
   const loadingDoc = Boolean(documentId && docState.docId !== documentId);
   const error = docState.docId === documentId ? docState.error || renderError : null;
 
-  if (targetPage !== prevTargetPage) {
+  if (
+    targetPage !== prevTargetPage ||
+    jumpKey !== prevJumpKey ||
+    documentId !== prevDocId
+  ) {
     setPrevTargetPage(targetPage);
+    setPrevJumpKey(jumpKey);
+    setPrevDocId(documentId);
     const next = Math.max(1, targetPage || 1);
     setPageNumber(numPages > 0 ? Math.min(next, numPages) : next);
   }
@@ -124,15 +133,17 @@ export default function PdfViewer({
     if (!documentId) return;
 
     let cancelled = false;
+    let loadedDoc = null;
     const url = getDocumentFileUrl(documentId);
     const loadingTask = pdfjsLib.getDocument(url);
 
     loadingTask.promise
       .then((doc) => {
         if (cancelled) {
-          doc.destroy();
+          Promise.resolve(doc.destroy()).catch(() => {});
           return;
         }
+        loadedDoc = doc;
         setRenderError(null);
         setDocState({
           docId: documentId,
@@ -154,6 +165,9 @@ export default function PdfViewer({
     return () => {
       cancelled = true;
       loadingTask.destroy().catch(() => {});
+      if (loadedDoc) {
+        Promise.resolve(loadedDoc.destroy()).catch(() => {});
+      }
     };
   }, [documentId]);
 

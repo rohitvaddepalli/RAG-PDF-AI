@@ -1,6 +1,7 @@
 """Persistent NumPy + SQLite vector store, hybrid RRF search, and cross-encoder reranking."""
 
 import logging
+import math
 import os
 import threading
 from pathlib import Path
@@ -195,11 +196,18 @@ class DocumentStore:
                 chunk_count=len(chunks),
             )
 
+    def save_index(self) -> None:
+        """Persist the current in-memory vector index to disk."""
+        self._ensure_initialized()
+        with self._lock:
+            self._save_index_locked()
+
     def add_chunks_batch(
         self,
         document_id: str,
         chunks: List[Dict[str, Any]],
         embeddings: np.ndarray,
+        persist: bool = True,
     ) -> None:
         """Append a batch of chunks and embeddings to SQLite and the vector index."""
         self._ensure_initialized()
@@ -229,7 +237,8 @@ class DocumentStore:
                 self._vectors = np.vstack([self._vectors, norm_embs])
                 self._rowids = np.concatenate([self._rowids, new_rowids])
 
-            self._save_index_locked()
+            if persist:
+                self._save_index_locked()
 
     def get_document(self, document_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve document metadata from SQLite."""
@@ -286,10 +295,15 @@ class DocumentStore:
         try:
             pairs = [(query_text, c["snippet"]) for c in candidates]
             scores = reranker.predict(pairs)
-            rescored = [
-                {**cand, "score": round(float(score), 4)}
-                for cand, score in zip(candidates, scores)
-            ]
+            rescored = []
+            for cand, raw_score in zip(candidates, scores):
+                s = float(raw_score)
+                if 0.0 <= s <= 1.0:
+                    calibrated = round(s, 4)
+                else:
+                    clamped = max(-20.0, min(20.0, s))
+                    calibrated = round(1.0 / (1.0 + math.exp(-clamped)), 4)
+                rescored.append({**cand, "score": calibrated})
             rescored.sort(key=lambda item: item["score"], reverse=True)
             return rescored[:top_k]
         except Exception as exc:
@@ -307,9 +321,19 @@ class DocumentStore:
         limit: int,
     ) -> List[Dict[str, Any]]:
         """Run cosine similarity scan and filter against active SQLite chunks."""
+        target_set = set(target_doc_ids) if target_doc_ids is not None else None
+        if target_doc_ids is not None:
+            active_rids = self._db.get_active_rowids_for_documents(target_doc_ids)
+            if not active_rids:
+                return []
+            mask = np.array([int(rid) in active_rids for rid in rowids], dtype=bool)
+            if not bool(np.any(mask)):
+                return []
+            vectors = vectors[mask]
+            rowids = rowids[mask]
+
         similarities = np.clip(vectors @ query_unit, -1.0, 1.0)
         sorted_indices = np.argsort(-similarities)
-        target_set = set(target_doc_ids) if target_doc_ids is not None else None
 
         dense_candidates: List[Dict[str, Any]] = []
         batch_size = min(_SQLITE_BATCH_SIZE, max(limit * 2, 128))
@@ -435,7 +459,15 @@ class DocumentStore:
                 reverse=True,
             )
             fused_candidates = [
-                _format_result(chunk_by_rid[rid], round(rrf_scores[rid], 6))
+                _format_result(
+                    chunk_by_rid[rid],
+                    round(
+                        max(0.0, min(1.0, dense_score_by_rid[rid]))
+                        if rid in dense_score_by_rid
+                        else min(1.0, rrf_scores[rid] * (_RRF_K + 1) / 2.0),
+                        4,
+                    ),
+                )
                 for rid in ranked_rids
             ]
 

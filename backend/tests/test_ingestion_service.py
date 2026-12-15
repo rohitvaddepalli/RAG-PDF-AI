@@ -277,3 +277,55 @@ def test_ingest_subbatches_embeddings_by_64(tmp_path):
     finally:
         service.shutdown()
         db.close()
+
+
+def test_cancel_document_during_ingestion_cleans_up_without_recreating(tmp_path, monkeypatch):
+    import threading
+
+    service, db, store, embedder = _make_isolated_service(tmp_path, "cancel_midstream")
+    try:
+        pdf_path = tmp_path / "cancel_doc.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4 placeholder")
+
+        batch1_done = threading.Event()
+        proceed_batch2 = threading.Event()
+
+        def _slow_iter(path, batch_size=25):
+            yield 10, [
+                {"page_number": i, "text": f"Batch 1 page {i} content about cancellation."}
+                for i in range(1, 6)
+            ]
+            batch1_done.set()
+            proceed_batch2.wait(timeout=5.0)
+            yield 10, [
+                {"page_number": i, "text": f"Batch 2 page {i} should never be indexed."}
+                for i in range(6, 11)
+            ]
+
+        monkeypatch.setattr("app.services.ingestion_service.iter_pdf_page_batches", _slow_iter)
+
+        doc_id = "doc_cancel_active"
+        db.create_document(doc_id=doc_id, file_name="cancel_doc.pdf", page_count=0, status="processing")
+
+        worker_result = {}
+
+        def _run():
+            worker_result["res"] = service.ingest_document_sync(doc_id, str(pdf_path))
+
+        t = threading.Thread(target=_run)
+        t.start()
+
+        assert batch1_done.wait(timeout=5.0)
+        proceed_batch2.set()
+        assert service.cancel_document(doc_id, timeout=5.0) is True
+        t.join(timeout=5.0)
+
+        assert worker_result["res"]["status"] == "cancelled"
+        assert db.get_document(doc_id) is None
+        assert db.search_bm25("cancellation", document_ids=[doc_id]) == []
+        assert db.get_section_summaries(document_ids=[doc_id]) == []
+        q_vec = embedder.encode_texts(["cancellation"])[0]
+        assert store.search(doc_id, q_vec, query_text="cancellation", threshold=0.0, use_reranker=False) == []
+    finally:
+        service.shutdown()
+        db.close()

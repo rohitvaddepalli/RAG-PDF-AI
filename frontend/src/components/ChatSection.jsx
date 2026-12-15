@@ -32,6 +32,7 @@ export default function ChatSection({
   documents = [],
   conversationId = null,
   messages = [],
+  streamResetToken = 0,
   onMessagesChange,
   onConversationCreated,
   onCitationClick,
@@ -39,6 +40,13 @@ export default function ChatSection({
   const [question, setQuestion] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState(null);
+  const [prevStreamResetToken, setPrevStreamResetToken] = useState(streamResetToken);
+
+  if (streamResetToken !== prevStreamResetToken) {
+    setPrevStreamResetToken(streamResetToken);
+    setIsStreaming(false);
+    setError(null);
+  }
 
   const abortControllerRef = useRef(null);
   const messagesEndRef = useRef(null);
@@ -67,6 +75,11 @@ export default function ChatSection({
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isStreaming]);
+
+  useEffect(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+  }, [streamResetToken]);
 
   useEffect(() => {
     return () => {
@@ -131,6 +144,7 @@ export default function ChatSection({
         conversationId: activeConvId || undefined,
         signal: controller.signal,
         onMeta: (meta) => {
+          if (controller.signal.aborted) return;
           if (meta?.conversation_id && meta.conversation_id !== activeConvId) {
             activeConvId = meta.conversation_id;
             onConversationCreated?.(meta.conversation_id);
@@ -142,13 +156,14 @@ export default function ChatSection({
           }));
         },
         onToken: (tokenText) => {
-          if (!tokenText) return;
+          if (controller.signal.aborted || !tokenText) return;
           updateAssistantMessage((msg) => ({
             ...msg,
             content: `${msg.content || ''}${tokenText}`,
           }));
         },
         onDone: (doneData) => {
+          if (controller.signal.aborted) return;
           if (doneData?.conversation_id && doneData.conversation_id !== activeConvId) {
             activeConvId = doneData.conversation_id;
             onConversationCreated?.(doneData.conversation_id);
@@ -164,6 +179,7 @@ export default function ChatSection({
           }));
         },
         onError: (err) => {
+          if (controller.signal.aborted) return;
           streamErrored = true;
           const errMessage = err?.message || 'Failed to stream answer from the document.';
           setError(errMessage);
@@ -176,14 +192,16 @@ export default function ChatSection({
         },
       });
 
-      if (!streamErrored) {
+      if (!controller.signal.aborted && !streamErrored) {
         updateAssistantMessage((msg) => (msg.isStreaming ? { ...msg, isStreaming: false } : msg));
       }
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
-      setIsStreaming(false);
+      if (!controller.signal.aborted) {
+        setIsStreaming(false);
+      }
     }
   };
 
@@ -310,7 +328,9 @@ export default function ChatSection({
                           src.document_id || (!isMultiDocMode ? selectedScope : null);
                         const canOpen = Boolean(targetDocId);
                         const matchPct =
-                          typeof src.score === 'number' ? Math.round(src.score * 100) : null;
+                          typeof src.score === 'number'
+                            ? Math.max(0, Math.min(100, Math.round(src.score * 100)))
+                            : null;
 
                         return (
                           <div key={sIdx} className="source-card">

@@ -132,8 +132,10 @@ class LLMService:
         context_blocks = []
         for idx, chunk in enumerate(context_chunks, start=1):
             page_num = chunk.get("page", "?")
+            file_name = chunk.get("file_name")
+            header_meta = f"{file_name}, Page {page_num}" if file_name else f"Page {page_num}"
             snippet = chunk.get("snippet", "").strip()
-            context_blocks.append(f"--- Context Block {idx} [Page {page_num}] ---\n{snippet}")
+            context_blocks.append(f"--- Context Block {idx} [{header_meta}] ---\n{snippet}")
 
         context_text = "\n\n".join(context_blocks)
         history_text = _format_history(history, max_turns=4)

@@ -194,3 +194,36 @@ def test_section_summaries_and_semantic_cache(tmp_path):
     assert len(db.get_cache_entries("doc_10", min_created_at=0.0)) == 1
 
     db.close()
+
+
+def test_get_section_summaries_multi_doc_stride_sampling(tmp_path):
+    db = _make_db(tmp_path)
+    db.create_document("doc_a", "a.pdf", page_count=30, status="ready")
+    db.create_document("doc_b", "b.pdf", page_count=30, status="ready")
+
+    for doc_id in ("doc_a", "doc_b"):
+        db.insert_section_summaries(
+            doc_id,
+            [
+                {
+                    "section_index": i,
+                    "start_page": i * 2 + 1,
+                    "end_page": i * 2 + 2,
+                    "title": f"Section {i}",
+                    "summary": f"{doc_id} summary {i}",
+                }
+                for i in range(15)
+            ],
+        )
+
+    sampled = db.get_section_summaries(document_ids=["doc_a", "doc_b"], limit=6)
+    assert len(sampled) == 6
+    doc_a_items = [s for s in sampled if s["document_id"] == "doc_a"]
+    doc_b_items = [s for s in sampled if s["document_id"] == "doc_b"]
+    assert len(doc_a_items) == 3
+    assert len(doc_b_items) == 3
+    # Start, middle, end section indices (0, 7, 14)
+    assert [s["section_index"] for s in doc_a_items] == [0, 7, 14]
+    assert [s["section_index"] for s in doc_b_items] == [0, 7, 14]
+
+    db.close()

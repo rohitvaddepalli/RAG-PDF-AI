@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Set, Union
 
 from app.config import settings
 
@@ -363,6 +363,20 @@ class DatabaseService:
             ).fetchall()
             return {int(row["id"]): _row_to_chunk(row) for row in rows}
 
+    def get_active_rowids_for_documents(self, doc_ids: List[str]) -> Set[int]:
+        """Return active (is_deleted = 0) chunk rowids belonging to the given document IDs."""
+        if not doc_ids:
+            return set()
+        unique_ids = list(dict.fromkeys(doc_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._lock:
+            conn = self._get_conn()
+            rows = conn.execute(
+                f"SELECT id FROM chunks WHERE doc_id IN ({placeholders}) AND is_deleted = 0",
+                unique_ids,
+            ).fetchall()
+            return {int(row["id"]) for row in rows}
+
     def search_bm25(
         self,
         query: str,
@@ -449,7 +463,7 @@ class DatabaseService:
         document_ids: Optional[List[str]] = None,
         limit: int = 12,
     ) -> List[Dict[str, Any]]:
-        """Retrieve section summaries optionally filtered by document IDs."""
+        """Retrieve section summaries sampled across all target documents and page ranges."""
         if limit <= 0:
             return []
         if document_ids is not None and len(document_ids) == 0:
@@ -458,10 +472,12 @@ class DatabaseService:
         params: List[Any] = []
         where_clause = ""
         if document_ids is not None:
-            placeholders = ",".join("?" for _ in document_ids)
+            unique_doc_ids = list(dict.fromkeys(document_ids))
+            placeholders = ",".join("?" for _ in unique_doc_ids)
             where_clause = f"WHERE s.doc_id IN ({placeholders})"
-            params.extend(document_ids)
-        params.append(limit)
+            params.extend(unique_doc_ids)
+        else:
+            unique_doc_ids = None
 
         with self._lock:
             conn = self._get_conn()
@@ -474,13 +490,16 @@ class DatabaseService:
                 LEFT JOIN documents d ON d.doc_id = s.doc_id
                 {where_clause}
                 ORDER BY s.doc_id ASC, s.section_index ASC, s.start_page ASC
-                LIMIT ?
                 """,
                 params,
             ).fetchall()
 
-        return [
-            {
+        if not rows:
+            return []
+
+        by_doc: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            item = {
                 "id": row["id"],
                 "doc_id": row["doc_id"],
                 "document_id": row["doc_id"],
@@ -492,8 +511,45 @@ class DatabaseService:
                 "summary": row["summary"],
                 "created_at": row["created_at"],
             }
-            for row in rows
-        ]
+            by_doc.setdefault(row["doc_id"], []).append(item)
+
+        if unique_doc_ids is not None:
+            doc_order = [d for d in unique_doc_ids if d in by_doc]
+        else:
+            doc_order = list(by_doc.keys())
+
+        if not doc_order:
+            return []
+
+        quotas = {doc_id: 0 for doc_id in doc_order}
+        remaining = limit
+        while remaining > 0:
+            progressed = False
+            for doc_id in doc_order:
+                if remaining == 0:
+                    break
+                if quotas[doc_id] < len(by_doc[doc_id]):
+                    quotas[doc_id] += 1
+                    remaining -= 1
+                    progressed = True
+            if not progressed:
+                break
+
+        sampled: List[Dict[str, Any]] = []
+        for doc_id in doc_order:
+            q = quotas[doc_id]
+            if q <= 0:
+                continue
+            items = by_doc[doc_id]
+            if q >= len(items):
+                sampled.extend(items)
+            elif q == 1:
+                sampled.append(items[0])
+            else:
+                indices = [round(i * (len(items) - 1) / (q - 1)) for i in range(q)]
+                sampled.extend(items[idx] for idx in indices)
+
+        return sampled[:limit]
 
     def create_conversation(
         self,

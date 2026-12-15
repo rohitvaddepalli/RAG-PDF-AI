@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -167,13 +168,38 @@ class IngestionService:
             max_workers=self._max_workers,
             thread_name_prefix="rag-ingestion",
         )
+        self._state_lock = threading.Lock()
+        self._shutdown_event = threading.Event()
+        self._cancel_events: Dict[str, threading.Event] = {}
+        self._active_events: Dict[str, threading.Event] = {}
 
     def enqueue_document(self, doc_id: str, pdf_path: str) -> None:
         """Schedule asynchronous background ingestion for a persisted PDF file."""
         self._executor.submit(self.ingest_document_sync, doc_id, pdf_path)
 
+    def cancel_document(self, doc_id: str, timeout: float = 2.0) -> bool:
+        """Signal cancellation for an in-flight ingestion and wait up to `timeout` seconds."""
+        with self._state_lock:
+            cancel_event = self._cancel_events.setdefault(doc_id, threading.Event())
+            cancel_event.set()
+            done_event = self._active_events.get(doc_id)
+        if done_event is not None:
+            return done_event.wait(timeout=timeout)
+        return True
+
+    def _is_cancelled(self, doc_id: str) -> bool:
+        if self._shutdown_event.is_set():
+            return True
+        with self._state_lock:
+            ev = self._cancel_events.get(doc_id)
+            return bool(ev is not None and ev.is_set())
+
     def shutdown(self, wait: bool = True) -> None:
-        """Shut down the background ingestion thread pool."""
+        """Signal cancellation to active workers and shut down the background thread pool."""
+        self._shutdown_event.set()
+        with self._state_lock:
+            for ev in self._cancel_events.values():
+                ev.set()
         self._executor.shutdown(wait=wait)
 
     def _encode_in_sub_batches(self, texts: List[str]) -> np.ndarray:
@@ -211,8 +237,14 @@ class IngestionService:
         )
         return 1
 
-    def _cleanup_partial_state(self, doc_id: str, file_name: str, page_count: int) -> None:
-        """Remove partial chunks/vectors/summaries while keeping a failed document record."""
+    def _cleanup_partial_state(
+        self,
+        doc_id: str,
+        file_name: str,
+        page_count: int,
+        recreate_failed: bool = True,
+    ) -> None:
+        """Remove partial chunks/vectors/summaries, optionally keeping a failed document record."""
         try:
             if hasattr(self._store, "delete_document"):
                 self._store.delete_document(doc_id)
@@ -221,7 +253,7 @@ class IngestionService:
         except Exception:
             logger.exception("Failed to clean up partial ingestion data for %s", doc_id)
 
-        if self._db.get_document(doc_id) is None:
+        if recreate_failed and self._db.get_document(doc_id) is None:
             self._db.create_document(
                 doc_id=doc_id,
                 file_name=file_name,
@@ -231,24 +263,10 @@ class IngestionService:
 
     def ingest_document_sync(self, doc_id: str, pdf_path: str) -> Dict[str, Any]:
         """Run the full batched ingestion pipeline synchronously and return the final status."""
-        self._db.init_db()
-        existing = self._db.get_document(doc_id)
-        file_name = existing["file_name"] if existing else Path(pdf_path).name
-
-        if existing is None:
-            self._db.create_document(
-                doc_id=doc_id,
-                file_name=file_name,
-                page_count=0,
-                status="processing",
-            )
-        else:
-            self._db.update_document_status(
-                doc_id=doc_id,
-                status="processing",
-                processed_pages=0,
-                chunk_count=0,
-            )
+        done_event = threading.Event()
+        with self._state_lock:
+            self._cancel_events.setdefault(doc_id, threading.Event())
+            self._active_events[doc_id] = done_event
 
         total_pages = 0
         processed_pages = 0
@@ -257,12 +275,46 @@ class IngestionService:
         section_index = 0
         window_size = max(1, int(settings.SECTION_SUMMARY_WINDOW))
         summary_buffer: List[Dict[str, Any]] = []
+        file_name = Path(pdf_path).name
 
         try:
+            if self._is_cancelled(doc_id):
+                return {
+                    "document_id": doc_id,
+                    "status": "cancelled",
+                    "page_count": 0,
+                    "processed_pages": 0,
+                    "chunk_count": 0,
+                }
+
+            self._db.init_db()
+            existing = self._db.get_document(doc_id)
+            file_name = existing["file_name"] if existing else Path(pdf_path).name
+
+            if existing is None:
+                self._db.create_document(
+                    doc_id=doc_id,
+                    file_name=file_name,
+                    page_count=0,
+                    status="processing",
+                )
+            else:
+                self._db.update_document_status(
+                    doc_id=doc_id,
+                    status="processing",
+                    processed_pages=0,
+                    chunk_count=0,
+                )
+
+            cancelled = False
             for doc_total_pages, batch_pages in iter_pdf_page_batches(
                 pdf_path,
                 batch_size=_PDF_BATCH_SIZE,
             ):
+                if self._is_cancelled(doc_id):
+                    cancelled = True
+                    break
+
                 if total_pages == 0:
                     total_pages = int(doc_total_pages)
 
@@ -274,8 +326,14 @@ class IngestionService:
                 if batch_chunks:
                     texts = [chunk["text"] for chunk in batch_chunks]
                     embeddings = self._encode_in_sub_batches(texts)
-                    self._store.add_chunks_batch(doc_id, batch_chunks, embeddings)
+                    self._store.add_chunks_batch(
+                        doc_id, batch_chunks, embeddings, persist=False
+                    )
                     total_chunks += len(batch_chunks)
+
+                if self._is_cancelled(doc_id):
+                    cancelled = True
+                    break
 
                 summary_buffer.extend(batch_pages)
                 while len(summary_buffer) >= window_size:
@@ -295,10 +353,26 @@ class IngestionService:
                     chunk_count=total_chunks,
                 )
 
+            if cancelled or self._is_cancelled(doc_id):
+                if total_chunks > 0 or summaries_inserted > 0:
+                    self._cleanup_partial_state(
+                        doc_id, file_name, total_pages, recreate_failed=False
+                    )
+                return {
+                    "document_id": doc_id,
+                    "status": "cancelled",
+                    "page_count": total_pages,
+                    "processed_pages": processed_pages,
+                    "chunk_count": 0,
+                }
+
             if summary_buffer:
                 summaries_inserted += self._persist_section_window(
                     doc_id, section_index, summary_buffer
                 )
+
+            if total_chunks > 0 and hasattr(self._store, "save_index"):
+                self._store.save_index()
 
             self._db.update_document_status(
                 doc_id=doc_id,
@@ -316,6 +390,19 @@ class IngestionService:
                 "section_count": summaries_inserted,
             }
         except Exception as exc:
+            if self._is_cancelled(doc_id):
+                if total_chunks > 0 or summaries_inserted > 0:
+                    self._cleanup_partial_state(
+                        doc_id, file_name, total_pages, recreate_failed=False
+                    )
+                return {
+                    "document_id": doc_id,
+                    "status": "cancelled",
+                    "page_count": total_pages,
+                    "processed_pages": processed_pages,
+                    "chunk_count": 0,
+                }
+
             error_msg = str(exc).strip() or exc.__class__.__name__
             logger.exception("Document ingestion failed for %s: %s", doc_id, error_msg)
 
@@ -338,6 +425,11 @@ class IngestionService:
                 "chunk_count": 0,
                 "error_message": error_msg,
             }
+        finally:
+            done_event.set()
+            with self._state_lock:
+                self._active_events.pop(doc_id, None)
+                self._cancel_events.pop(doc_id, None)
 
 
 ingestion_service = IngestionService()
