@@ -1,5 +1,5 @@
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, NoReturn, Optional
 from google import genai
 from google.genai import types
 
@@ -21,12 +21,57 @@ SYSTEM_PROMPT: str = (
     "5. Format your response cleanly using standard Markdown headings/bullets, and use plain Unicode arrows (→) instead of LaTeX math (like $\\rightarrow$)."
 )
 
+REWRITE_PROMPT_TEMPLATE: str = (
+    "Rewrite the follow-up user question into a clear, standalone search query using the conversation history.\n"
+    "Resolve pronouns and implicit references without answering the question. "
+    "Return ONLY the rewritten standalone query text.\n\n"
+    "Conversation history:\n"
+    "{history}\n\n"
+    "Follow-up question: {question}\n"
+    "Standalone search query:"
+)
+
 
 def sanitize_error_message(error_str: str) -> str:
     sanitized = re.sub(r"AIza[0-9A-Za-z\-_]{35}", "[REDACTED_API_KEY]", error_str)
     sanitized = re.sub(r"(?i)(key|api[_-]?key)=([a-zA-Z0-9_\-]+)", r"\1=[REDACTED]", sanitized)
     sanitized = re.sub(r"(?i)bearer\s+[a-zA-Z0-9_\-\.]+", "Bearer [REDACTED_TOKEN]", sanitized)
     return sanitized
+
+
+def _format_history(history: Optional[List[Dict[str, Any]]], max_turns: int) -> str:
+    """Format up to `max_turns` non-empty conversation turns into role-prefixed lines."""
+    if not history or max_turns <= 0:
+        return ""
+    lines: List[str] = []
+    for turn in history:
+        content = str(turn.get("content", "")).strip()
+        if not content:
+            continue
+        role = str(turn.get("role", "user")).strip().capitalize() or "User"
+        lines.append(f"{role}: {content}")
+    return "\n".join(lines[-max_turns:])
+
+
+def _raise_mapped_gemini_error(exc: Exception) -> NoReturn:
+    """Map Gemini client exceptions into sanitized RuntimeError messages."""
+    raw_err = str(exc)
+    sanitized = sanitize_error_message(raw_err)
+    err_lower = raw_err.lower()
+
+    if "429" in raw_err or "resource_exhausted" in err_lower or "quota" in err_lower:
+        raise RuntimeError(
+            "Gemini API rate limit or quota exceeded. Please check your plan or try again later."
+        ) from exc
+    if "api key" in err_lower or "unauthenticated" in err_lower:
+        raise RuntimeError(
+            "Gemini API authentication failed. Please verify that your GEMINI_API_KEY is valid."
+        ) from exc
+    if any(k in err_lower for k in ["timeout", "connect", "network", "socket"]):
+        raise RuntimeError(
+            "Network error connecting to Gemini API. Please check your internet connection."
+        ) from exc
+    raise RuntimeError(f"Gemini API error: {sanitized}") from exc
 
 
 class LLMService:
@@ -42,7 +87,48 @@ class LLMService:
             )
         return genai.Client(api_key=key.strip())
 
-    def build_prompt(self, question: str, context_chunks: List[Dict[str, Any]]) -> str:
+    def _resolve_model(self, model_name: Optional[str]) -> str:
+        return model_name or self.model_name or settings.GEMINI_MODEL
+
+    def rewrite_query(
+        self,
+        question: str,
+        history: List[Dict[str, Any]],
+        model_name: Optional[str] = None,
+    ) -> str:
+        """Rewrite a follow-up question into a standalone query using recent history."""
+        cleaned_question = question.strip()
+        if not cleaned_question or not history:
+            return cleaned_question
+
+        history_text = _format_history(history, max_turns=6)
+        if not history_text:
+            return cleaned_question
+
+        prompt = REWRITE_PROMPT_TEMPLATE.format(
+            history=history_text,
+            question=cleaned_question,
+        )
+        target_model = self._resolve_model(model_name)
+
+        try:
+            client = self._get_client()
+            response = client.models.generate_content(
+                model=target_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+            rewritten = response.text.strip() if response and response.text else ""
+            return rewritten or cleaned_question
+        except Exception:
+            return cleaned_question
+
+    def build_prompt(
+        self,
+        question: str,
+        context_chunks: List[Dict[str, Any]],
+        history: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
         context_blocks = []
         for idx, chunk in enumerate(context_chunks, start=1):
             page_num = chunk.get("page", "?")
@@ -50,8 +136,13 @@ class LLMService:
             context_blocks.append(f"--- Context Block {idx} [Page {page_num}] ---\n{snippet}")
 
         context_text = "\n\n".join(context_blocks)
+        history_text = _format_history(history, max_turns=4)
+        history_section = (
+            f"Conversation history:\n{history_text}\n\n" if history_text else ""
+        )
 
         return (
+            f"{history_section}"
             "Context from document:\n"
             f"<context>\n{context_text}\n</context>\n\n"
             f"User Question: {question.strip()}\n\n"
@@ -62,6 +153,7 @@ class LLMService:
         self,
         question: str,
         context_chunks: List[Dict[str, Any]],
+        history: Optional[List[Dict[str, Any]]] = None,
         model_name: Optional[str] = None,
     ) -> str:
         """
@@ -70,6 +162,7 @@ class LLMService:
         Args:
             question: User's question text.
             context_chunks: Top-K retrieved chunks with 'page' and 'snippet'.
+            history: Optional recent conversation turns.
             model_name: Optional model override.
 
         Returns:
@@ -78,8 +171,8 @@ class LLMService:
         if not context_chunks:
             return INSUFFICIENT_CONTEXT_MESSAGE
 
-        prompt = self.build_prompt(question, context_chunks)
-        target_model = model_name or self.model_name or settings.GEMINI_MODEL
+        prompt = self.build_prompt(question, context_chunks, history=history)
+        target_model = self._resolve_model(model_name)
 
         try:
             client = self._get_client()
@@ -102,25 +195,46 @@ class LLMService:
 
             return text_output
 
-        except Exception as e:
-            raw_err = str(e)
-            sanitized = sanitize_error_message(raw_err)
-            err_lower = raw_err.lower()
+        except Exception as exc:
+            _raise_mapped_gemini_error(exc)
 
-            if "429" in raw_err or "resource_exhausted" in err_lower or "quota" in err_lower:
-                raise RuntimeError(
-                    "Gemini API rate limit or quota exceeded. Please check your plan or try again later."
-                ) from e
-            elif "api key" in err_lower or "unauthenticated" in err_lower:
-                raise RuntimeError(
-                    "Gemini API authentication failed. Please verify that your GEMINI_API_KEY is valid."
-                ) from e
-            elif any(k in err_lower for k in ["timeout", "connect", "network", "socket"]):
-                raise RuntimeError(
-                    "Network error connecting to Gemini API. Please check your internet connection."
-                ) from e
-            else:
-                raise RuntimeError(f"Gemini API error: {sanitized}") from e
+    def stream_answer(
+        self,
+        question: str,
+        context_chunks: List[Dict[str, Any]],
+        history: Optional[List[Dict[str, Any]]] = None,
+        model_name: Optional[str] = None,
+    ) -> Iterator[str]:
+        """Stream grounded answer text chunks from Gemini."""
+        if not context_chunks:
+            yield INSUFFICIENT_CONTEXT_MESSAGE
+            return
+
+        prompt = self.build_prompt(question, context_chunks, history=history)
+        target_model = self._resolve_model(model_name)
+
+        try:
+            client = self._get_client()
+            config = types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.0,
+            )
+            stream = client.models.generate_content_stream(
+                model=target_model,
+                contents=prompt,
+                config=config,
+            )
+            yielded_any = False
+            for chunk in stream:
+                text = getattr(chunk, "text", None)
+                if text:
+                    yielded_any = True
+                    yield text
+
+            if not yielded_any:
+                yield INSUFFICIENT_CONTEXT_MESSAGE
+        except Exception as exc:
+            _raise_mapped_gemini_error(exc)
 
 
 llm_service = LLMService()
