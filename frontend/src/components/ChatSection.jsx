@@ -210,6 +210,7 @@ export default function ChatSection({
   documents = [],
   conversationId = null,
   messages = [],
+  isLoadingConversation = false,
   streamResetToken = 0,
   onMessagesChange,
   onConversationCreated,
@@ -268,7 +269,7 @@ export default function ChatSection({
   const handleSubmit = async (event) => {
     if (event) event.preventDefault();
     const trimmedQuestion = question.trim();
-    if (!trimmedQuestion || !isSelectedDocReady || isStreaming) return;
+    if (!trimmedQuestion || !isSelectedDocReady || isStreaming || isLoadingConversation) return;
 
     setError(null);
     setQuestion('');
@@ -393,7 +394,7 @@ export default function ChatSection({
 
         {messages.length === 0 && isSelectedDocReady && (
           <QuickPromptBar
-            disabled={!isSelectedDocReady || isStreaming}
+            disabled={!isSelectedDocReady || isStreaming || isLoadingConversation}
             onSelectPrompt={setQuestion}
           />
         )}
@@ -434,11 +435,13 @@ export default function ChatSection({
               value={question}
               onChange={(event) => setQuestion(event.target.value)}
               placeholder={
-                isSelectedDocReady
-                  ? `Ask anything about ${scopeLabel}...`
-                  : 'Upload and process a PDF to start asking questions...'
+                isLoadingConversation
+                  ? 'Loading conversation...'
+                  : isSelectedDocReady
+                    ? `Ask anything about ${scopeLabel}...`
+                    : 'Upload and process a PDF to start asking questions...'
               }
-              disabled={!isSelectedDocReady || isStreaming}
+              disabled={!isSelectedDocReady || isStreaming || isLoadingConversation}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !event.shiftKey) {
                   event.preventDefault();
@@ -459,7 +462,7 @@ export default function ChatSection({
               <button
                 type="submit"
                 className="btn btn-primary send-btn"
-                disabled={!isSelectedDocReady || !question.trim()}
+                disabled={!isSelectedDocReady || isLoadingConversation || !question.trim()}
               >
                 <Send size={18} />
                 <span>Ask</span>

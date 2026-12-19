@@ -374,3 +374,18 @@ def test_document_file_and_delete_reject_resolved_path_outside_pdf_dir(client, t
     assert del_res.status_code == 400
     assert "invalid document file path" in del_res.json()["detail"].lower()
     assert outside_file.exists()
+
+
+def test_sync_upload_cleans_up_pdf_when_chunk_pages_fails(tmp_path, monkeypatch):
+    from app.main import _process_upload_sync
+
+    pdf_dir = tmp_path / "pdfs"
+    monkeypatch.setattr(settings, "PDF_DIR", pdf_dir)
+    monkeypatch.setattr(settings, "CHUNK_SIZE", 100)
+    monkeypatch.setattr(settings, "CHUNK_OVERLAP", 100)
+
+    pdf_bytes = create_dummy_pdf("Valid PDF bytes for chunk cleanup test.")
+    with pytest.raises(ValueError, match="chunk_overlap"):
+        _process_upload_sync("invalid_config.pdf", pdf_bytes, async_mode=False)
+
+    assert list(pdf_dir.glob("*.pdf")) == []

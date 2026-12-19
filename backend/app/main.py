@@ -133,11 +133,15 @@ def _handle_sync_upload(doc_id: str, filename: str, pdf_path: Path, pdf_bytes: b
             detail=f"An unexpected error occurred while parsing the PDF: {error}",
         )
 
-    chunks = chunk_pages(
-        pages=pages,
-        chunk_size=settings.CHUNK_SIZE,
-        chunk_overlap=settings.CHUNK_OVERLAP,
-    )
+    try:
+        chunks = chunk_pages(
+            pages=pages,
+            chunk_size=settings.CHUNK_SIZE,
+            chunk_overlap=settings.CHUNK_OVERLAP,
+        )
+    except Exception:
+        pdf_path.unlink(missing_ok=True)
+        raise
     if not chunks:
         pdf_path.unlink(missing_ok=True)
         raise HTTPException(

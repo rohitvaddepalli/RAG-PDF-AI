@@ -32,6 +32,15 @@ function resolveScopeFromConversation(conversationScope, documents) {
   return hasMatchingDocument ? conversationScope : null;
 }
 
+function clearStreamingFlags(prevMessages) {
+  if (!prevMessages.some((msg) => msg.isStreaming)) {
+    return prevMessages;
+  }
+  return prevMessages.map((msg) =>
+    msg.isStreaming ? { ...msg, isStreaming: false } : msg,
+  );
+}
+
 export default function App() {
   const [backendStatus, setBackendStatus] = useState('checking');
   const [documents, setDocuments] = useState([]);
@@ -39,6 +48,7 @@ export default function App() {
   const [selectedScope, setSelectedScope] = useState('all');
   const [activeConversationId, setActiveConversationId] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [isLoadingConversation, setIsLoadingConversation] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState(null);
   const [viewerState, setViewerState] = useState(null);
@@ -184,6 +194,7 @@ export default function App() {
 
   const handleNewChat = () => {
     conversationLoadSeqRef.current += 1;
+    setIsLoadingConversation(false);
     setStreamResetToken((token) => token + 1);
     setActiveConversationId(null);
     setMessages([]);
@@ -194,7 +205,9 @@ export default function App() {
   const handleSelectConversation = async (convId) => {
     setWorkspaceError(null);
     setStreamResetToken((token) => token + 1);
+    setMessages(clearStreamingFlags);
     const requestId = ++conversationLoadSeqRef.current;
+    setIsLoadingConversation(true);
 
     try {
       const detail = await getConversation(convId);
@@ -211,6 +224,10 @@ export default function App() {
     } catch (err) {
       if (requestId !== conversationLoadSeqRef.current) return;
       setWorkspaceError(err?.message || 'Failed to load conversation.');
+    } finally {
+      if (requestId === conversationLoadSeqRef.current) {
+        setIsLoadingConversation(false);
+      }
     }
   };
 
@@ -223,6 +240,7 @@ export default function App() {
       );
       if (activeConversationId === convId) {
         conversationLoadSeqRef.current += 1;
+        setIsLoadingConversation(false);
         setStreamResetToken((token) => token + 1);
         setActiveConversationId(null);
         setMessages([]);
@@ -328,6 +346,7 @@ export default function App() {
             documents={documents}
             conversationId={activeConversationId}
             messages={messages}
+            isLoadingConversation={isLoadingConversation}
             streamResetToken={streamResetToken}
             onMessagesChange={setMessages}
             onConversationCreated={handleConversationCreated}
