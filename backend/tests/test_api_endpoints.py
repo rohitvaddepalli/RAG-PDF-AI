@@ -389,3 +389,25 @@ def test_sync_upload_cleans_up_pdf_when_chunk_pages_fails(tmp_path, monkeypatch)
         _process_upload_sync("invalid_config.pdf", pdf_bytes, async_mode=False)
 
     assert list(pdf_dir.glob("*.pdf")) == []
+
+
+def test_sync_upload_logs_cleanup_oserror_and_reraises_chunk_error(tmp_path, monkeypatch, caplog):
+    from pathlib import Path
+    from app.main import _process_upload_sync
+
+    pdf_dir = tmp_path / "pdfs"
+    monkeypatch.setattr(settings, "PDF_DIR", pdf_dir)
+    monkeypatch.setattr(settings, "CHUNK_SIZE", 100)
+    monkeypatch.setattr(settings, "CHUNK_OVERLAP", 100)
+
+    def fail_unlink(self, missing_ok=False):
+        raise OSError("file locked")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+
+    pdf_bytes = create_dummy_pdf("Valid PDF bytes for unlink OSError test.")
+    with caplog.at_level("WARNING", logger="app.main"):
+        with pytest.raises(ValueError, match="chunk_overlap"):
+            _process_upload_sync("locked_cleanup.pdf", pdf_bytes, async_mode=False)
+
+    assert "file locked" in caplog.text

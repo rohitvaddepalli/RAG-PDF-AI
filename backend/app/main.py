@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,8 @@ from app.services.ingestion_service import build_section_summary, ingestion_serv
 from app.services.llm_service import llm_service
 from app.services.pdf_service import PDFExtractionError, extract_pages_from_pdf_bytes
 from app.services.retrieval_service import document_store
+
+logger = logging.getLogger(__name__)
 
 _FALLBACK_NOT_FOUND = "I couldn't find this in the document"
 
@@ -140,7 +143,14 @@ def _handle_sync_upload(doc_id: str, filename: str, pdf_path: Path, pdf_bytes: b
             chunk_overlap=settings.CHUNK_OVERLAP,
         )
     except Exception:
-        pdf_path.unlink(missing_ok=True)
+        try:
+            pdf_path.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            logger.warning(
+                "Failed to remove uploaded PDF %s after chunking error: %s",
+                pdf_path,
+                cleanup_error,
+            )
         raise
     if not chunks:
         pdf_path.unlink(missing_ok=True)
