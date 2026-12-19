@@ -1,3 +1,5 @@
+"""Google Gemini service for query rewriting and grounded answer generation."""
+
 import re
 from typing import Any, Dict, Iterator, List, NoReturn, Optional
 from google import genai
@@ -31,8 +33,14 @@ REWRITE_PROMPT_TEMPLATE: str = (
     "Standalone search query:"
 )
 
+_REWRITE_HISTORY_TURNS = 6
+_ANSWER_HISTORY_TURNS = 4
+_NETWORK_ERROR_KEYWORDS = ("timeout", "connect", "network", "socket")
+
 
 def sanitize_error_message(error_str: str) -> str:
+    """Redact API keys and bearer tokens before surfacing upstream error text."""
+    # Redact Google API keys (AIza...), query-param keys, and Bearer tokens.
     sanitized = re.sub(r"AIza[0-9A-Za-z\-_]{35}", "[REDACTED_API_KEY]", error_str)
     sanitized = re.sub(r"(?i)(key|api[_-]?key)=([a-zA-Z0-9_\-]+)", r"\1=[REDACTED]", sanitized)
     sanitized = re.sub(r"(?i)bearer\s+[a-zA-Z0-9_\-\.]+", "Bearer [REDACTED_TOKEN]", sanitized)
@@ -55,27 +63,28 @@ def _format_history(history: Optional[List[Dict[str, Any]]], max_turns: int) -> 
 
 def _raise_mapped_gemini_error(exc: Exception) -> NoReturn:
     """Map Gemini client exceptions into sanitized RuntimeError messages."""
-    raw_err = str(exc)
-    sanitized = sanitize_error_message(raw_err)
-    err_lower = raw_err.lower()
+    raw_error = str(exc)
+    error_lower = raw_error.lower()
 
-    if "429" in raw_err or "resource_exhausted" in err_lower or "quota" in err_lower:
+    if "429" in raw_error or "resource_exhausted" in error_lower or "quota" in error_lower:
         raise RuntimeError(
             "Gemini API rate limit or quota exceeded. Please check your plan or try again later."
         ) from exc
-    if "api key" in err_lower or "unauthenticated" in err_lower:
+    if "api key" in error_lower or "unauthenticated" in error_lower:
         raise RuntimeError(
             "Gemini API authentication failed. Please verify that your GEMINI_API_KEY is valid."
         ) from exc
-    if any(k in err_lower for k in ["timeout", "connect", "network", "socket"]):
+    if any(keyword in error_lower for keyword in _NETWORK_ERROR_KEYWORDS):
         raise RuntimeError(
             "Network error connecting to Gemini API. Please check your internet connection."
         ) from exc
-    raise RuntimeError(f"Gemini API error: {sanitized}") from exc
+    raise RuntimeError(f"Gemini API error: {sanitize_error_message(raw_error)}") from exc
 
 
 class LLMService:
-    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
+    """Wrapper around Google Gemini for query rewriting, sync Q&A, and streaming Q&A."""
+
+    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None) -> None:
         self.api_key = api_key or settings.GEMINI_API_KEY
         self.model_name = model_name or settings.GEMINI_MODEL
 
@@ -90,6 +99,14 @@ class LLMService:
     def _resolve_model(self, model_name: Optional[str]) -> str:
         return model_name or self.model_name or settings.GEMINI_MODEL
 
+    @staticmethod
+    def _build_generation_config() -> types.GenerateContentConfig:
+        # temperature=0.0 keeps answers strictly grounded and deterministic.
+        return types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.0,
+        )
+
     def rewrite_query(
         self,
         question: str,
@@ -101,7 +118,7 @@ class LLMService:
         if not cleaned_question or not history:
             return cleaned_question
 
-        history_text = _format_history(history, max_turns=6)
+        history_text = _format_history(history, max_turns=_REWRITE_HISTORY_TURNS)
         if not history_text:
             return cleaned_question
 
@@ -121,6 +138,7 @@ class LLMService:
             rewritten = response.text.strip() if response and response.text else ""
             return rewritten or cleaned_question
         except Exception:
+            # Query rewriting is best-effort; fall back to the original question.
             return cleaned_question
 
     def build_prompt(
@@ -129,16 +147,17 @@ class LLMService:
         context_chunks: List[Dict[str, Any]],
         history: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
-        context_blocks = []
-        for idx, chunk in enumerate(context_chunks, start=1):
-            page_num = chunk.get("page", "?")
+        """Assemble recent conversation history, delimited context blocks, and question."""
+        context_blocks: List[str] = []
+        for block_index, chunk in enumerate(context_chunks, start=1):
+            page_number = chunk.get("page", "?")
             file_name = chunk.get("file_name")
-            header_meta = f"{file_name}, Page {page_num}" if file_name else f"Page {page_num}"
+            header_meta = f"{file_name}, Page {page_number}" if file_name else f"Page {page_number}"
             snippet = chunk.get("snippet", "").strip()
-            context_blocks.append(f"--- Context Block {idx} [{header_meta}] ---\n{snippet}")
+            context_blocks.append(f"--- Context Block {block_index} [{header_meta}] ---\n{snippet}")
 
         context_text = "\n\n".join(context_blocks)
-        history_text = _format_history(history, max_turns=4)
+        history_text = _format_history(history, max_turns=_ANSWER_HISTORY_TURNS)
         history_section = (
             f"Conversation history:\n{history_text}\n\n" if history_text else ""
         )
@@ -158,18 +177,7 @@ class LLMService:
         history: Optional[List[Dict[str, Any]]] = None,
         model_name: Optional[str] = None,
     ) -> str:
-        """
-        Generate a factual response from the retrieved document chunks.
-
-        Args:
-            question: User's question text.
-            context_chunks: Top-K retrieved chunks with 'page' and 'snippet'.
-            history: Optional recent conversation turns.
-            model_name: Optional model override.
-
-        Returns:
-            Grounded answer text.
-        """
+        """Generate a factual, grounded response from the retrieved document chunks."""
         if not context_chunks:
             return INSUFFICIENT_CONTEXT_MESSAGE
 
@@ -178,25 +186,13 @@ class LLMService:
 
         try:
             client = self._get_client()
-            config = types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                temperature=0.0,
-            )
             response = client.models.generate_content(
                 model=target_model,
                 contents=prompt,
-                config=config,
+                config=self._build_generation_config(),
             )
-
-            text_output = ""
-            if response and response.text:
-                text_output = response.text.strip()
-
-            if not text_output:
-                return INSUFFICIENT_CONTEXT_MESSAGE
-
-            return text_output
-
+            text_output = response.text.strip() if response and response.text else ""
+            return text_output or INSUFFICIENT_CONTEXT_MESSAGE
         except Exception as exc:
             _raise_mapped_gemini_error(exc)
 
@@ -217,14 +213,10 @@ class LLMService:
 
         try:
             client = self._get_client()
-            config = types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                temperature=0.0,
-            )
             stream = client.models.generate_content_stream(
                 model=target_model,
                 contents=prompt,
-                config=config,
+                config=self._build_generation_config(),
             )
             yielded_any = False
             for chunk in stream:

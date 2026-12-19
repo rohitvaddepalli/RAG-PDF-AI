@@ -19,12 +19,12 @@ except ImportError:  # pragma: no cover - optional runtime fallback
 
 logger = logging.getLogger(__name__)
 
-_RRF_K = 60
-_SQLITE_BATCH_SIZE = 500
+_RRF_K = 60  # Standard Reciprocal Rank Fusion dampening constant.
+_SQLITE_BATCH_SIZE = 500  # Keeps SQLite IN (...) parameter lists well under limits.
 
 
 def _normalize_matrix(embeddings: np.ndarray) -> np.ndarray:
-    """Return L2-normalized float32 2D array."""
+    """Return an L2-normalized 2D float32 array (zero vectors stay zero)."""
     arr = np.asarray(embeddings, dtype=np.float32)
     if arr.size == 0:
         return np.empty((0, 0), dtype=np.float32)
@@ -33,6 +33,26 @@ def _normalize_matrix(embeddings: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
     safe_norms = np.where(norms > 1e-12, norms, 1.0)
     return np.where(norms > 1e-12, arr / safe_norms, 0.0).astype(np.float32)
+
+
+def _normalize_query_vector(
+    query_vector: np.ndarray,
+    expected_dim: int,
+) -> Optional[np.ndarray]:
+    """Flatten and L2-normalize a query vector, or return None if invalid or mismatched."""
+    vector = np.asarray(query_vector, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(vector))
+    if vector.size == 0 or norm <= 1e-12 or vector.shape[0] != expected_dim:
+        return None
+    return vector / norm
+
+
+def _calibrate_reranker_score(raw_score: float) -> float:
+    """Map CrossEncoder outputs to [0, 1]; apply clamped sigmoid to unbounded logits."""
+    if 0.0 <= raw_score <= 1.0:
+        return round(raw_score, 4)
+    clamped = max(-20.0, min(20.0, raw_score))
+    return round(1.0 / (1.0 + math.exp(-clamped)), 4)
 
 
 def _format_result(chunk: Dict[str, Any], score: float) -> Dict[str, Any]:
@@ -45,6 +65,54 @@ def _format_result(chunk: Dict[str, Any], score: float) -> Dict[str, Any]:
         "document_id": chunk.get("document_id", chunk.get("doc_id", "")),
         "file_name": chunk.get("file_name", ""),
     }
+
+
+def _fuse_with_rrf(
+    dense_candidates: List[Dict[str, Any]],
+    bm25_results: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Merge dense and BM25 rankings using Reciprocal Rank Fusion (RRF).
+
+    Preserves the underlying cosine score when available so UI match percentages
+    remain calibrated in [0, 1] rather than raw ~0.03 RRF values.
+    """
+    if not bm25_results:
+        return [
+            _format_result(candidate["chunk"], round(candidate["dense_score"], 4))
+            for candidate in dense_candidates
+        ]
+
+    rrf_scores: Dict[int, float] = {}
+    chunk_by_rowid: Dict[int, Dict[str, Any]] = {}
+    dense_score_by_rowid: Dict[int, float] = {}
+
+    for rank, candidate in enumerate(dense_candidates, start=1):
+        rowid = candidate["rowid"]
+        rrf_scores[rowid] = rrf_scores.get(rowid, 0.0) + 1.0 / (_RRF_K + rank)
+        chunk_by_rowid[rowid] = candidate["chunk"]
+        dense_score_by_rowid[rowid] = candidate["dense_score"]
+
+    for rank, bm25_hit in enumerate(bm25_results, start=1):
+        rowid = int(bm25_hit["rowid"])
+        rrf_scores[rowid] = rrf_scores.get(rowid, 0.0) + 1.0 / (_RRF_K + rank)
+        chunk_by_rowid.setdefault(rowid, bm25_hit)
+
+    ranked_rowids = sorted(
+        rrf_scores.keys(),
+        key=lambda rowid: (rrf_scores[rowid], dense_score_by_rowid.get(rowid, -1.0)),
+        reverse=True,
+    )
+
+    fused: List[Dict[str, Any]] = []
+    for rowid in ranked_rowids:
+        if rowid in dense_score_by_rowid:
+            calibrated_score = max(0.0, min(1.0, dense_score_by_rowid[rowid]))
+        else:
+            # BM25-only hit: scale RRF contribution into [0, 1] for consistent display.
+            calibrated_score = min(1.0, rrf_scores[rowid] * (_RRF_K + 1) / 2.0)
+        fused.append(_format_result(chunk_by_rowid[rowid], round(calibrated_score, 4)))
+    return fused
 
 
 class DocumentStore:
@@ -100,15 +168,15 @@ class DocumentStore:
         )
         rowids_to_save = self._rowids
 
-        vec_tmp = target_dir / "vectors.tmp.npy"
-        rid_tmp = target_dir / "rowids.tmp.npy"
-        with open(vec_tmp, "wb") as f:
-            np.save(f, vectors_to_save)
-        with open(rid_tmp, "wb") as f:
-            np.save(f, rowids_to_save)
+        vectors_tmp_path = target_dir / "vectors.tmp.npy"
+        rowids_tmp_path = target_dir / "rowids.tmp.npy"
+        with open(vectors_tmp_path, "wb") as vectors_file:
+            np.save(vectors_file, vectors_to_save)
+        with open(rowids_tmp_path, "wb") as rowids_file:
+            np.save(rowids_file, rowids_to_save)
 
-        os.replace(vec_tmp, target_dir / "vectors.npy")
-        os.replace(rid_tmp, target_dir / "rowids.npy")
+        os.replace(vectors_tmp_path, target_dir / "vectors.npy")
+        os.replace(rowids_tmp_path, target_dir / "rowids.npy")
 
     def _compact_locked(self) -> bool:
         """Remove vectors whose SQLite rowids are deleted or missing; return True if modified."""
@@ -293,17 +361,12 @@ class DocumentStore:
             return candidates[:top_k]
 
         try:
-            pairs = [(query_text, c["snippet"]) for c in candidates]
-            scores = reranker.predict(pairs)
-            rescored = []
-            for cand, raw_score in zip(candidates, scores):
-                s = float(raw_score)
-                if 0.0 <= s <= 1.0:
-                    calibrated = round(s, 4)
-                else:
-                    clamped = max(-20.0, min(20.0, s))
-                    calibrated = round(1.0 / (1.0 + math.exp(-clamped)), 4)
-                rescored.append({**cand, "score": calibrated})
+            query_snippet_pairs = [(query_text, candidate["snippet"]) for candidate in candidates]
+            raw_scores = reranker.predict(query_snippet_pairs)
+            rescored = [
+                {**candidate, "score": _calibrate_reranker_score(float(raw_score))}
+                for candidate, raw_score in zip(candidates, raw_scores)
+            ]
             rescored.sort(key=lambda item: item["score"], reverse=True)
             return rescored[:top_k]
         except Exception as exc:
@@ -375,9 +438,14 @@ class DocumentStore:
     ) -> List[Dict[str, Any]]:
         """
         Hybrid dense + FTS5 BM25 search with Reciprocal Rank Fusion and optional reranking.
+
+        Scope semantics: `document_ids=[]` matches nothing; passing neither
+        `document_id` nor `document_ids` searches across all active documents.
+        Returned scores are calibrated to [0, 1].
         """
+        # --- Step 1: resolve document scope and validate query inputs ---
         if document_ids is not None:
-            if len(document_ids) == 0:
+            if not document_ids:
                 return []
             target_doc_ids: Optional[List[str]] = list(dict.fromkeys(document_ids))
         elif document_id is not None:
@@ -396,12 +464,11 @@ class DocumentStore:
         if vectors is None or vectors.shape[0] == 0 or rowids.size == 0:
             return []
 
-        q = np.asarray(query_vector, dtype=np.float32).reshape(-1)
-        q_norm = float(np.linalg.norm(q))
-        if q.size == 0 or q_norm <= 1e-12 or q.shape[0] != vectors.shape[1]:
+        query_unit = _normalize_query_vector(query_vector, expected_dim=vectors.shape[1])
+        if query_unit is None:
             return []
-        query_unit = q / q_norm
 
+        # --- Step 2: dense cosine search + relevance threshold filter ---
         candidate_k = max(int(settings.CANDIDATE_TOP_K), int(top_k))
         dense_candidates = self._dense_search(
             vectors=vectors,
@@ -412,17 +479,16 @@ class DocumentStore:
         )
         if not dense_candidates:
             return []
-
-        max_dense_score = dense_candidates[0]["dense_score"]
-        if threshold > 0 and max_dense_score < threshold:
+        if threshold > 0 and dense_candidates[0]["dense_score"] < threshold:
             return []
 
         dense_filtered = [
-            cand for cand in dense_candidates if cand["dense_score"] >= threshold
+            candidate for candidate in dense_candidates if candidate["dense_score"] >= threshold
         ]
         if not dense_filtered:
             return []
 
+        # --- Step 3: BM25 lexical search + Reciprocal Rank Fusion ---
         cleaned_query = query_text.strip()
         bm25_results = (
             self._db.search_bm25(
@@ -431,46 +497,9 @@ class DocumentStore:
             if cleaned_query
             else []
         )
+        fused_candidates = _fuse_with_rrf(dense_filtered, bm25_results)
 
-        if not bm25_results:
-            fused_candidates = [
-                _format_result(cand["chunk"], round(cand["dense_score"], 4))
-                for cand in dense_filtered
-            ]
-        else:
-            rrf_scores: Dict[int, float] = {}
-            chunk_by_rid: Dict[int, Dict[str, Any]] = {}
-            dense_score_by_rid: Dict[int, float] = {}
-
-            for rank, cand in enumerate(dense_filtered, start=1):
-                rid = cand["rowid"]
-                rrf_scores[rid] = rrf_scores.get(rid, 0.0) + 1.0 / (_RRF_K + rank)
-                chunk_by_rid[rid] = cand["chunk"]
-                dense_score_by_rid[rid] = cand["dense_score"]
-
-            for rank, bm_item in enumerate(bm25_results, start=1):
-                rid = int(bm_item["rowid"])
-                rrf_scores[rid] = rrf_scores.get(rid, 0.0) + 1.0 / (_RRF_K + rank)
-                chunk_by_rid.setdefault(rid, bm_item)
-
-            ranked_rids = sorted(
-                rrf_scores.keys(),
-                key=lambda rid: (rrf_scores[rid], dense_score_by_rid.get(rid, -1.0)),
-                reverse=True,
-            )
-            fused_candidates = [
-                _format_result(
-                    chunk_by_rid[rid],
-                    round(
-                        max(0.0, min(1.0, dense_score_by_rid[rid]))
-                        if rid in dense_score_by_rid
-                        else min(1.0, rrf_scores[rid] * (_RRF_K + 1) / 2.0),
-                        4,
-                    ),
-                )
-                for rid in ranked_rids
-            ]
-
+        # --- Step 4: optional cross-encoder reranking ---
         if use_reranker and settings.ENABLE_RERANKER and cleaned_query:
             rerank_k = min(int(top_k), int(settings.RERANK_TOP_K))
             return self.rerank_chunks(cleaned_query, fused_candidates, top_k=rerank_k)

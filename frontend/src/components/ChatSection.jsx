@@ -11,6 +11,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { askQuestionStream } from '../api';
+import { formatTimeOfDay, isDocumentReady } from '../utils';
 import FormattedAnswer from './FormattedAnswer';
 
 const QUICK_PROMPTS = [
@@ -19,12 +20,189 @@ const QUICK_PROMPTS = [
   'What action items or recommendations are outlined?',
 ];
 
-function formatMessageTime(ts) {
-  if (!ts) return '';
-  const ms = typeof ts === 'number' && ts < 1e12 ? ts * 1000 : ts;
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+function createTurnMessages(questionText, nowSeconds) {
+  const userMessageId = `user-${Date.now()}`;
+  const assistantMessageId = `assistant-${Date.now() + 1}`;
+  return {
+    assistantMessageId,
+    messages: [
+      {
+        id: userMessageId,
+        role: 'user',
+        content: questionText,
+        created_at: nowSeconds,
+      },
+      {
+        id: assistantMessageId,
+        role: 'assistant',
+        content: '',
+        sources: [],
+        isStreaming: true,
+        created_at: nowSeconds,
+      },
+    ],
+  };
+}
+
+function StatusNotice({ documentCount, isSelectedDocReady, selectedDocStatus }) {
+  if (documentCount === 0) {
+    return (
+      <div className="overlay-notice chat-empty-upload-prompt">
+        <BookOpen size={24} />
+        <div>
+          <strong>No PDFs uploaded yet</strong>
+          <p>Upload a PDF in the sidebar to start asking grounded questions.</p>
+        </div>
+      </div>
+    );
+  }
+  if (isSelectedDocReady) {
+    return null;
+  }
+  return (
+    <div className="overlay-notice">
+      <Loader2 size={20} className="spinner" />
+      <p>
+        {selectedDocStatus === 'failed'
+          ? 'Selected document failed processing. Choose another PDF or re-upload.'
+          : 'Waiting for document ingestion to finish before querying...'}
+      </p>
+    </div>
+  );
+}
+
+function QuickPromptBar({ disabled, onSelectPrompt }) {
+  return (
+    <div className="quick-prompts">
+      <span className="prompt-label">Quick Prompts:</span>
+      <div className="prompt-chips">
+        {QUICK_PROMPTS.map((prompt, idx) => (
+          <button
+            key={idx}
+            type="button"
+            className="chip"
+            disabled={disabled}
+            onClick={() => onSelectPrompt(prompt)}
+          >
+            <Sparkles size={12} />
+            <span>{prompt}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function SourceCard({ source, isMultiDocMode, selectedScope, onCitationClick }) {
+  const targetDocId = source.document_id || (!isMultiDocMode ? selectedScope : null);
+  const canOpen = Boolean(targetDocId);
+  const matchPercent =
+    typeof source.score === 'number'
+      ? Math.max(0, Math.min(100, Math.round(source.score * 100)))
+      : null;
+
+  const openCitation = () =>
+    onCitationClick?.({
+      documentId: targetDocId,
+      fileName: source.file_name,
+      page: source.page,
+      snippet: source.snippet,
+    });
+
+  return (
+    <div className="source-card">
+      <div className="source-meta">
+        <button
+          type="button"
+          className="page-pill citation-pill-btn"
+          disabled={!canOpen}
+          title={
+            canOpen
+              ? `Jump to page ${source.page} in PDF viewer`
+              : 'Document reference unavailable'
+          }
+          onClick={openCitation}
+        >
+          <span>Page {source.page}</span>
+        </button>
+
+        {isMultiDocMode && source.file_name && (
+          <button
+            type="button"
+            className="doc-pill citation-pill-btn"
+            disabled={!canOpen}
+            title={source.file_name}
+            onClick={openCitation}
+          >
+            <FileText size={11} />
+            <span className="doc-pill-name">{source.file_name}</span>
+          </button>
+        )}
+
+        {matchPercent !== null && (
+          <span className="score-pill">{matchPercent}% match</span>
+        )}
+      </div>
+      {source.snippet && <div className="source-snippet">"{source.snippet}"</div>}
+    </div>
+  );
+}
+
+function ChatMessageItem({ message, isMultiDocMode, selectedScope, onCitationClick }) {
+  if (message.role === 'user') {
+    return (
+      <div className="chat-message chat-message-user">
+        <div className="query-row">
+          <span className="query-badge">Q:</span>
+          <span className="query-text">{message.content}</span>
+          <span className="query-time">{formatTimeOfDay(message.created_at)}</span>
+        </div>
+      </div>
+    );
+  }
+
+  const sources = Array.isArray(message.sources) ? message.sources : [];
+  const showTypingIndicator = message.isStreaming && !message.content;
+
+  return (
+    <div className="answer-card chat-message chat-message-assistant">
+      <div className="answer-body">
+        {showTypingIndicator ? (
+          <div className="streaming-indicator">
+            <Loader2 className="spinner" size={16} />
+            <span>Retrieving relevant chunks & streaming grounded answer...</span>
+          </div>
+        ) : (
+          <div className="answer-content">
+            <FormattedAnswer text={message.content || ''} />
+            {message.isStreaming && (
+              <span className="streaming-cursor" aria-hidden="true" />
+            )}
+          </div>
+        )}
+      </div>
+
+      {sources.length > 0 && (
+        <div className="sources-container">
+          <div className="sources-title">
+            <Bookmark size={14} />
+            <span>Source References ({sources.length})</span>
+          </div>
+          <div className="sources-grid">
+            {sources.map((source, sourceIndex) => (
+              <SourceCard
+                key={sourceIndex}
+                source={source}
+                isMultiDocMode={isMultiDocMode}
+                selectedScope={selectedScope}
+                onCitationClick={onCitationClick}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export default function ChatSection({
@@ -42,6 +220,7 @@ export default function ChatSection({
   const [error, setError] = useState(null);
   const [prevStreamResetToken, setPrevStreamResetToken] = useState(streamResetToken);
 
+  // Reset transient UI state synchronously during render when switching conversations.
   if (streamResetToken !== prevStreamResetToken) {
     setPrevStreamResetToken(streamResetToken);
     setIsStreaming(false);
@@ -51,23 +230,16 @@ export default function ChatSection({
   const abortControllerRef = useRef(null);
   const messagesEndRef = useRef(null);
 
-  const completedDocs = documents.filter(
-    (doc) => doc.status === 'completed' || doc.status === 'ready',
-  );
-  const selectedDoc =
-    selectedScope !== 'all'
-      ? documents.find((doc) => doc.document_id === selectedScope)
-      : null;
-
-  const isSelectedDocReady =
-    selectedScope === 'all'
-      ? completedDocs.length > 0
-      : Boolean(
-          selectedDoc &&
-            (selectedDoc.status === 'completed' || selectedDoc.status === 'ready'),
-        );
-
   const isMultiDocMode = selectedScope === 'all';
+  const completedDocs = documents.filter(isDocumentReady);
+  const selectedDoc = isMultiDocMode
+    ? null
+    : documents.find((doc) => doc.document_id === selectedScope);
+
+  const isSelectedDocReady = isMultiDocMode
+    ? completedDocs.length > 0
+    : isDocumentReady(selectedDoc);
+
   const scopeLabel = isMultiDocMode
     ? `All Documents (${completedDocs.length})`
     : selectedDoc?.file_name || 'Selected Document';
@@ -93,87 +265,73 @@ export default function ChatSection({
     setIsStreaming(false);
   };
 
-  const handleSubmit = async (e) => {
-    if (e) e.preventDefault();
-    const cleanQ = question.trim();
-    if (!cleanQ || !isSelectedDocReady || isStreaming) return;
+  const handleSubmit = async (event) => {
+    if (event) event.preventDefault();
+    const trimmedQuestion = question.trim();
+    if (!trimmedQuestion || !isSelectedDocReady || isStreaming) return;
 
     setError(null);
     setQuestion('');
     setIsStreaming(true);
 
-    const userMsgId = `user-${Date.now()}`;
-    const assistantMsgId = `assistant-${Date.now() + 1}`;
-    const nowSec = Date.now() / 1000;
-
-    onMessagesChange?.((prev) => [
-      ...prev,
-      {
-        id: userMsgId,
-        role: 'user',
-        content: cleanQ,
-        created_at: nowSec,
-      },
-      {
-        id: assistantMsgId,
-        role: 'assistant',
-        content: '',
-        sources: [],
-        isStreaming: true,
-        created_at: nowSec,
-      },
-    ]);
+    const { assistantMessageId, messages: newTurnMessages } = createTurnMessages(
+      trimmedQuestion,
+      Date.now() / 1000,
+    );
+    onMessagesChange?.((prev) => [...prev, ...newTurnMessages]);
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    let activeConvId = conversationId;
+    let activeConversationId = conversationId;
     let streamErrored = false;
 
     const updateAssistantMessage = (updater) => {
       onMessagesChange?.((prev) =>
-        prev.map((msg) => (msg.id === assistantMsgId ? updater(msg) : msg)),
+        prev.map((message) =>
+          message.id === assistantMessageId ? updater(message) : message,
+        ),
       );
     };
 
     try {
       await askQuestionStream({
         documentId: isMultiDocMode ? undefined : selectedScope,
-        documentIds: isMultiDocMode ? completedDocs.map((d) => d.document_id) : undefined,
-        question: cleanQ,
-        conversationId: activeConvId || undefined,
+        documentIds: isMultiDocMode ? completedDocs.map((doc) => doc.document_id) : undefined,
+        question: trimmedQuestion,
+        conversationId: activeConversationId || undefined,
         signal: controller.signal,
         onMeta: (meta) => {
           if (controller.signal.aborted) return;
-          if (meta?.conversation_id && meta.conversation_id !== activeConvId) {
-            activeConvId = meta.conversation_id;
+          if (meta?.conversation_id && meta.conversation_id !== activeConversationId) {
+            activeConversationId = meta.conversation_id;
             onConversationCreated?.(meta.conversation_id);
           }
-          updateAssistantMessage((msg) => ({
-            ...msg,
-            sources: Array.isArray(meta?.sources) ? meta.sources : msg.sources,
+          updateAssistantMessage((message) => ({
+            ...message,
+            sources: Array.isArray(meta?.sources) ? meta.sources : message.sources,
             cached: Boolean(meta?.cached),
           }));
         },
         onToken: (tokenText) => {
           if (controller.signal.aborted || !tokenText) return;
-          updateAssistantMessage((msg) => ({
-            ...msg,
-            content: `${msg.content || ''}${tokenText}`,
+          updateAssistantMessage((message) => ({
+            ...message,
+            content: `${message.content || ''}${tokenText}`,
           }));
         },
         onDone: (doneData) => {
           if (controller.signal.aborted) return;
-          if (doneData?.conversation_id && doneData.conversation_id !== activeConvId) {
-            activeConvId = doneData.conversation_id;
+          if (doneData?.conversation_id && doneData.conversation_id !== activeConversationId) {
+            activeConversationId = doneData.conversation_id;
             onConversationCreated?.(doneData.conversation_id);
-          } else if (activeConvId) {
-            onConversationCreated?.(activeConvId);
+          } else if (activeConversationId) {
+            onConversationCreated?.(activeConversationId);
           }
-          updateAssistantMessage((msg) => ({
-            ...msg,
-            content: doneData?.answer ?? msg.content,
-            sources: Array.isArray(doneData?.sources) ? doneData.sources : msg.sources,
+          updateAssistantMessage((message) => ({
+            ...message,
+            content: doneData?.answer ?? message.content,
+            sources: Array.isArray(doneData?.sources) ? doneData.sources : message.sources,
             cached: Boolean(doneData?.cached),
             isStreaming: false,
           }));
@@ -181,11 +339,11 @@ export default function ChatSection({
         onError: (err) => {
           if (controller.signal.aborted) return;
           streamErrored = true;
-          const errMessage = err?.message || 'Failed to stream answer from the document.';
-          setError(errMessage);
-          updateAssistantMessage((msg) => ({
-            ...msg,
-            content: msg.content || `Error: ${errMessage}`,
+          const errorMessage = err?.message || 'Failed to stream answer from the document.';
+          setError(errorMessage);
+          updateAssistantMessage((message) => ({
+            ...message,
+            content: message.content || `Error: ${errorMessage}`,
             isStreaming: false,
             isError: true,
           }));
@@ -193,7 +351,9 @@ export default function ChatSection({
       });
 
       if (!controller.signal.aborted && !streamErrored) {
-        updateAssistantMessage((msg) => (msg.isStreaming ? { ...msg, isStreaming: false } : msg));
+        updateAssistantMessage((message) =>
+          message.isStreaming ? { ...message, isStreaming: false } : message,
+        );
       }
     } finally {
       if (abortControllerRef.current === controller) {
@@ -203,10 +363,6 @@ export default function ChatSection({
         setIsStreaming(false);
       }
     }
-  };
-
-  const handleQuickPrompt = (promptText) => {
-    setQuestion(promptText);
   };
 
   return (
@@ -229,43 +385,17 @@ export default function ChatSection({
           )}
         </div>
 
-        {documents.length === 0 ? (
-          <div className="overlay-notice chat-empty-upload-prompt">
-            <BookOpen size={24} />
-            <div>
-              <strong>No PDFs uploaded yet</strong>
-              <p>Upload a PDF in the sidebar to start asking grounded questions.</p>
-            </div>
-          </div>
-        ) : !isSelectedDocReady ? (
-          <div className="overlay-notice">
-            <Loader2 size={20} className="spinner" />
-            <p>
-              {selectedDoc?.status === 'failed'
-                ? 'Selected document failed processing. Choose another PDF or re-upload.'
-                : 'Waiting for document ingestion to finish before querying...'}
-            </p>
-          </div>
-        ) : null}
+        <StatusNotice
+          documentCount={documents.length}
+          isSelectedDocReady={isSelectedDocReady}
+          selectedDocStatus={selectedDoc?.status}
+        />
 
         {messages.length === 0 && isSelectedDocReady && (
-          <div className="quick-prompts">
-            <span className="prompt-label">Quick Prompts:</span>
-            <div className="prompt-chips">
-              {QUICK_PROMPTS.map((prompt, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className="chip"
-                  disabled={!isSelectedDocReady || isStreaming}
-                  onClick={() => handleQuickPrompt(prompt)}
-                >
-                  <Sparkles size={12} />
-                  <span>{prompt}</span>
-                </button>
-              ))}
-            </div>
-          </div>
+          <QuickPromptBar
+            disabled={!isSelectedDocReady || isStreaming}
+            onSelectPrompt={setQuestion}
+          />
         )}
 
         {error && (
@@ -284,112 +414,15 @@ export default function ChatSection({
             </div>
           )}
 
-          {messages.map((msg) => {
-            if (msg.role === 'user') {
-              return (
-                <div key={msg.id} className="chat-message chat-message-user">
-                  <div className="query-row">
-                    <span className="query-badge">Q:</span>
-                    <span className="query-text">{msg.content}</span>
-                    <span className="query-time">{formatMessageTime(msg.created_at)}</span>
-                  </div>
-                </div>
-              );
-            }
-
-            const sources = Array.isArray(msg.sources) ? msg.sources : [];
-            const showTypingIndicator = msg.isStreaming && !msg.content;
-
-            return (
-              <div key={msg.id} className="answer-card chat-message chat-message-assistant">
-                <div className="answer-body">
-                  {showTypingIndicator ? (
-                    <div className="streaming-indicator">
-                      <Loader2 className="spinner" size={16} />
-                      <span>Retrieving relevant chunks & streaming grounded answer...</span>
-                    </div>
-                  ) : (
-                    <div className="answer-content">
-                      <FormattedAnswer text={msg.content || ''} />
-                      {msg.isStreaming && <span className="streaming-cursor" aria-hidden="true" />}
-                    </div>
-                  )}
-                </div>
-
-                {sources.length > 0 && (
-                  <div className="sources-container">
-                    <div className="sources-title">
-                      <Bookmark size={14} />
-                      <span>Source References ({sources.length})</span>
-                    </div>
-                    <div className="sources-grid">
-                      {sources.map((src, sIdx) => {
-                        const targetDocId =
-                          src.document_id || (!isMultiDocMode ? selectedScope : null);
-                        const canOpen = Boolean(targetDocId);
-                        const matchPct =
-                          typeof src.score === 'number'
-                            ? Math.max(0, Math.min(100, Math.round(src.score * 100)))
-                            : null;
-
-                        return (
-                          <div key={sIdx} className="source-card">
-                            <div className="source-meta">
-                              <button
-                                type="button"
-                                className="page-pill citation-pill-btn"
-                                disabled={!canOpen}
-                                title={
-                                  canOpen
-                                    ? `Jump to page ${src.page} in PDF viewer`
-                                    : 'Document reference unavailable'
-                                }
-                                onClick={() =>
-                                  onCitationClick?.({
-                                    documentId: targetDocId,
-                                    fileName: src.file_name,
-                                    page: src.page,
-                                    snippet: src.snippet,
-                                  })
-                                }
-                              >
-                                <span>Page {src.page}</span>
-                              </button>
-
-                              {isMultiDocMode && src.file_name && (
-                                <button
-                                  type="button"
-                                  className="doc-pill citation-pill-btn"
-                                  disabled={!canOpen}
-                                  title={src.file_name}
-                                  onClick={() =>
-                                    onCitationClick?.({
-                                      documentId: targetDocId,
-                                      fileName: src.file_name,
-                                      page: src.page,
-                                      snippet: src.snippet,
-                                    })
-                                  }
-                                >
-                                  <FileText size={11} />
-                                  <span className="doc-pill-name">{src.file_name}</span>
-                                </button>
-                              )}
-
-                              {matchPct !== null && (
-                                <span className="score-pill">{matchPct}% match</span>
-                              )}
-                            </div>
-                            {src.snippet && <div className="source-snippet">"{src.snippet}"</div>}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })}
+          {messages.map((message) => (
+            <ChatMessageItem
+              key={message.id}
+              message={message}
+              isMultiDocMode={isMultiDocMode}
+              selectedScope={selectedScope}
+              onCitationClick={onCitationClick}
+            />
+          ))}
           <div ref={messagesEndRef} />
         </div>
 
@@ -399,16 +432,16 @@ export default function ChatSection({
               className="text-input"
               rows={2}
               value={question}
-              onChange={(e) => setQuestion(e.target.value)}
+              onChange={(event) => setQuestion(event.target.value)}
               placeholder={
                 isSelectedDocReady
                   ? `Ask anything about ${scopeLabel}...`
                   : 'Upload and process a PDF to start asking questions...'
               }
               disabled={!isSelectedDocReady || isStreaming}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault();
                   handleSubmit();
                 }
               }}

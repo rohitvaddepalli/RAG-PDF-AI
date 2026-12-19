@@ -1,3 +1,5 @@
+"""PDF text extraction using PyMuPDF with lazy RapidOCR fallback for scanned pages."""
+
 import os
 import threading
 from typing import Any, Dict, Iterator, List, Tuple
@@ -5,6 +7,7 @@ import fitz
 
 _OCR_LOCK = threading.Lock()
 _OCR_ENGINE: Any = None
+_OCR_RENDER_DPI = 200
 _ZERO_TEXT_ERROR_MSG = (
     "Scanned or image-only PDF: No extractable text found (including OCR). "
     "Please upload a readable document."
@@ -12,6 +15,8 @@ _ZERO_TEXT_ERROR_MSG = (
 
 
 class PDFExtractionError(Exception):
+    """Raised when a PDF cannot be validated or yields no extractable text."""
+
     def __init__(self, message: str = "Failed to extract text from PDF.") -> None:
         self.message = message
         super().__init__(message)
@@ -31,26 +36,30 @@ def _get_ocr_engine() -> Any:
 
 def _run_ocr_on_page(page: fitz.Page) -> str:
     """Render a PDF page to a 200-DPI PNG and extract text via RapidOCR."""
-    pix = page.get_pixmap(dpi=200)
+    pixmap = page.get_pixmap(dpi=_OCR_RENDER_DPI)
     try:
-        png_bytes = pix.tobytes("png")
+        png_bytes = pixmap.tobytes("png")
     finally:
-        pix = None
+        # Release native PyMuPDF pixmap memory promptly on large documents.
+        pixmap = None
 
     engine = _get_ocr_engine()
-    result, _ = engine(png_bytes)
-    if not result:
+    ocr_items, _ = engine(png_bytes)
+    if not ocr_items:
         return ""
-    lines = [str(line[1]) for line in result if len(line) > 1 and line[1]]
+
+    # Each RapidOCR item is [bbox, text, confidence].
+    lines = [str(item[1]) for item in ocr_items if len(item) > 1 and item[1]]
     return "\n".join(lines).strip()
 
 
 def _extract_page_text(page: fitz.Page) -> str:
     """Extract selectable text from a page, falling back to OCR when empty."""
-    cleaned = (page.get_text("text", sort=True) or "").strip()
-    if not cleaned:
-        cleaned = _run_ocr_on_page(page).strip()
-    return cleaned
+    # sort=True preserves natural reading order across multi-column PDF layouts.
+    extracted_text = (page.get_text("text", sort=True) or "").strip()
+    if not extracted_text:
+        extracted_text = _run_ocr_on_page(page).strip()
+    return extracted_text
 
 
 def _validate_opened_doc(doc: fitz.Document) -> int:
@@ -79,49 +88,47 @@ def _iter_doc_page_batches(
     total_words = 0
 
     try:
-        for page_idx, page in enumerate(doc, start=1):
-            cleaned = _extract_page_text(page)
-            total_words += len(cleaned.split())
+        for page_number, page in enumerate(doc, start=1):
+            page_text = _extract_page_text(page)
+            total_words += len(page_text.split())
             batch.append({
-                "page_number": page_idx,
-                "text": cleaned,
+                "page_number": page_number,
+                "text": page_text,
             })
-            if len(batch) >= batch_size:
-                if total_words == 0 and page_idx == total_pages:
-                    raise PDFExtractionError(_ZERO_TEXT_ERROR_MSG)
+
+            is_last_page = page_number == total_pages
+            if len(batch) >= batch_size and not is_last_page:
                 yield total_pages, batch
                 batch = []
 
-        if batch:
-            if total_words == 0:
-                raise PDFExtractionError(_ZERO_TEXT_ERROR_MSG)
-            yield total_pages, batch
-        elif total_words == 0:
+        if total_words == 0:
             raise PDFExtractionError(_ZERO_TEXT_ERROR_MSG)
+        if batch:
+            yield total_pages, batch
     finally:
         doc.close()
 
 
 def extract_pages_from_pdf_bytes(pdf_bytes: bytes) -> List[Dict[str, Any]]:
     """
-    Extract text page by page from PDF raw bytes, using local OCR fallback on 0-word pages.
+    Extract text page by page from raw PDF bytes, using OCR on blank-text pages.
 
     Args:
         pdf_bytes: Raw binary content of the PDF file.
 
     Returns:
-        List of dicts: [{"page_number": int, "text": str}]
+        List of dicts: `[{"page_number": int, "text": str}]`.
 
     Raises:
-        PDFExtractionError: If file is empty, corrupted, encrypted, or has no extractable text.
+        PDFExtractionError: If the PDF is empty, corrupted, encrypted, or has no text.
     """
-    if not pdf_bytes or len(pdf_bytes) == 0:
+    if not pdf_bytes:
         raise PDFExtractionError("The uploaded file is empty (0 bytes).")
 
     try:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    except Exception as e:
-        raise PDFExtractionError(f"Corrupted or invalid PDF file: {str(e)}")
+    except Exception as error:
+        raise PDFExtractionError(f"Corrupted or invalid PDF file: {error}")
 
     total_pages = _validate_opened_doc(doc)
     pages: List[Dict[str, Any]] = []
@@ -159,8 +166,8 @@ def iter_pdf_page_batches(
 
     try:
         doc = fitz.open(pdf_path)
-    except Exception as e:
-        raise PDFExtractionError(f"Corrupted or invalid PDF file: {str(e)}")
+    except Exception as error:
+        raise PDFExtractionError(f"Corrupted or invalid PDF file: {error}")
 
     total_pages = _validate_opened_doc(doc)
     return _iter_doc_page_batches(doc, total_pages=total_pages, batch_size=batch_size)

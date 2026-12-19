@@ -20,6 +20,23 @@ def _normalize_vector(vector: np.ndarray) -> Optional[np.ndarray]:
     return (arr / norm).astype(np.float32)
 
 
+def _compute_cosine_similarity(
+    normalized_query: np.ndarray,
+    raw_embedding_bytes: Optional[bytes],
+) -> Optional[float]:
+    """Return cosine similarity clamped to [-1, 1], or None when bytes are invalid."""
+    if not raw_embedding_bytes:
+        return None
+    entry_vector = np.frombuffer(raw_embedding_bytes, dtype=np.float32)
+    if entry_vector.shape != normalized_query.shape:
+        return None
+    normalized_entry = _normalize_vector(entry_vector)
+    if normalized_entry is None:
+        return None
+    similarity = float(np.dot(normalized_query, normalized_entry))
+    return min(1.0, max(-1.0, similarity))
+
+
 class SemanticCacheService:
     """Semantic similarity cache scoped by document selection and TTL."""
 
@@ -33,7 +50,7 @@ class SemanticCacheService:
 
     @staticmethod
     def make_scope_key(document_ids: Optional[List[str]]) -> str:
-        """Build a deterministic comma-separated scope key from document IDs."""
+        """Build a deterministic comma-separated scope key (e.g. 'doc1,doc2' or '__all__')."""
         if not document_ids:
             return "__all__"
         unique_ids = sorted(
@@ -46,13 +63,13 @@ class SemanticCacheService:
         scope_key: str,
         query_vector: np.ndarray,
     ) -> Optional[Dict[str, Any]]:
-        """Return the best cached answer exceeding the similarity threshold within TTL."""
+        """Return the highest-similarity cached answer meeting threshold within TTL."""
         ttl_seconds = settings.SEMANTIC_CACHE_TTL_SECONDS
         if ttl_seconds <= 0:
             return None
 
-        norm_query = _normalize_vector(query_vector)
-        if norm_query is None:
+        normalized_query = _normalize_vector(query_vector)
+        if normalized_query is None:
             return None
 
         min_created_at = time.time() - ttl_seconds
@@ -62,23 +79,16 @@ class SemanticCacheService:
 
         threshold = settings.SEMANTIC_CACHE_THRESHOLD
         best_entry: Optional[Dict[str, Any]] = None
-        best_sim = -1.0
+        best_similarity = -1.0
 
         for entry in entries:
-            raw_bytes = entry.get("embedding_bytes")
-            if not raw_bytes:
+            similarity = _compute_cosine_similarity(
+                normalized_query, entry.get("embedding_bytes")
+            )
+            if similarity is None:
                 continue
-            entry_vec = np.frombuffer(raw_bytes, dtype=np.float32)
-            if entry_vec.shape != norm_query.shape:
-                continue
-            norm_entry = _normalize_vector(entry_vec)
-            if norm_entry is None:
-                continue
-
-            sim = float(np.dot(norm_query, norm_entry))
-            sim = min(1.0, max(-1.0, sim))
-            if sim >= threshold and sim > best_sim:
-                best_sim = sim
+            if similarity >= threshold and similarity > best_similarity:
+                best_similarity = similarity
                 best_entry = entry
 
         if best_entry is None:
@@ -87,7 +97,7 @@ class SemanticCacheService:
         return {
             "answer": best_entry["answer"],
             "sources": best_entry["sources"],
-            "similarity": best_sim,
+            "similarity": best_similarity,
         }
 
     def set_cached_answer(
@@ -99,14 +109,14 @@ class SemanticCacheService:
         sources: List[Dict[str, Any]],
     ) -> None:
         """Normalize and persist a semantic cache entry for the given scope."""
-        norm_query = _normalize_vector(query_vector)
-        if norm_query is None:
+        normalized_query = _normalize_vector(query_vector)
+        if normalized_query is None:
             return
 
         self.db.insert_cache_entry(
             scope_key=scope_key,
             query_text=query_text,
-            embedding_bytes=norm_query.astype(np.float32).tobytes(),
+            embedding_bytes=normalized_query.astype(np.float32).tobytes(),
             answer=answer,
             sources=sources,
         )

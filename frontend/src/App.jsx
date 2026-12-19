@@ -13,6 +13,24 @@ import {
   getConversation,
   deleteConversation,
 } from './api';
+import { isDocumentPending } from './utils';
+
+const HEALTH_POLL_INTERVAL_MS = 15000;
+const STATUS_POLL_INTERVAL_MS = 1500;
+
+function resolveScopeFromConversation(conversationScope, documents) {
+  const isMultiDocScope =
+    conversationScope === 'all' ||
+    conversationScope === '__all__' ||
+    (typeof conversationScope === 'string' && conversationScope.includes(','));
+
+  if (isMultiDocScope) {
+    return 'all';
+  }
+  const hasMatchingDocument =
+    conversationScope && documents.some((doc) => doc.document_id === conversationScope);
+  return hasMatchingDocument ? conversationScope : null;
+}
 
 export default function App() {
   const [backendStatus, setBackendStatus] = useState('checking');
@@ -28,7 +46,8 @@ export default function App() {
   const [streamResetToken, setStreamResetToken] = useState(0);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
 
-  const selectConvSeqRef = useRef(0);
+  // Monotonic sequence ID to ignore stale responses when switching conversations rapidly.
+  const conversationLoadSeqRef = useRef(0);
 
   const refreshDocuments = useCallback(async () => {
     try {
@@ -75,18 +94,16 @@ export default function App() {
     pingBackend();
     loadInitialData();
 
-    const interval = setInterval(pingBackend, 15000);
+    const intervalId = setInterval(pingBackend, HEALTH_POLL_INTERVAL_MS);
     return () => {
       cancelled = true;
-      clearInterval(interval);
+      clearInterval(intervalId);
     };
   }, []);
 
   // Poll document status every 1.5s while any document is queued or processing.
   useEffect(() => {
-    const pendingDocs = documents.filter(
-      (doc) => doc.status === 'queued' || doc.status === 'processing',
-    );
+    const pendingDocs = documents.filter(isDocumentPending);
     if (pendingDocs.length === 0) return;
 
     let cancelled = false;
@@ -101,12 +118,11 @@ export default function App() {
       const updatesById = new Map();
 
       for (const result of results) {
-        if (result.status === 'fulfilled' && result.value) {
-          const updated = result.value;
-          updatesById.set(updated.document_id, updated);
-          if (updated.status === 'completed' || updated.status === 'failed') {
-            shouldRefreshList = true;
-          }
+        if (result.status !== 'fulfilled' || !result.value) continue;
+        const updatedDoc = result.value;
+        updatesById.set(updatedDoc.document_id, updatedDoc);
+        if (updatedDoc.status === 'completed' || updatedDoc.status === 'failed') {
+          shouldRefreshList = true;
         }
       }
 
@@ -121,7 +137,7 @@ export default function App() {
       }
     };
 
-    const intervalId = setInterval(pollStatuses, 1500);
+    const intervalId = setInterval(pollStatuses, STATUS_POLL_INTERVAL_MS);
     return () => {
       cancelled = true;
       clearInterval(intervalId);
@@ -167,8 +183,8 @@ export default function App() {
   };
 
   const handleNewChat = () => {
-    selectConvSeqRef.current += 1;
-    setStreamResetToken((t) => t + 1);
+    conversationLoadSeqRef.current += 1;
+    setStreamResetToken((token) => token + 1);
     setActiveConversationId(null);
     setMessages([]);
     setWorkspaceError(null);
@@ -177,30 +193,23 @@ export default function App() {
 
   const handleSelectConversation = async (convId) => {
     setWorkspaceError(null);
-    setStreamResetToken((t) => t + 1);
-    const reqSeq = ++selectConvSeqRef.current;
+    setStreamResetToken((token) => token + 1);
+    const requestId = ++conversationLoadSeqRef.current;
+
     try {
       const detail = await getConversation(convId);
-      if (reqSeq !== selectConvSeqRef.current) return;
+      if (requestId !== conversationLoadSeqRef.current) return;
+
       setActiveConversationId(convId);
       setMessages(Array.isArray(detail?.messages) ? detail.messages : []);
 
-      const scope = detail?.document_scope;
-      if (
-        scope === 'all' ||
-        scope === '__all__' ||
-        (typeof scope === 'string' && scope.includes(','))
-      ) {
-        setSelectedScope('all');
-      } else if (
-        scope &&
-        documents.some((doc) => doc.document_id === scope)
-      ) {
-        setSelectedScope(scope);
+      const nextScope = resolveScopeFromConversation(detail?.document_scope, documents);
+      if (nextScope) {
+        setSelectedScope(nextScope);
       }
       setIsMobileSidebarOpen(false);
     } catch (err) {
-      if (reqSeq !== selectConvSeqRef.current) return;
+      if (requestId !== conversationLoadSeqRef.current) return;
       setWorkspaceError(err?.message || 'Failed to load conversation.');
     }
   };
@@ -213,8 +222,8 @@ export default function App() {
         prev.filter((conv) => (conv.id ?? conv.conversation_id) !== convId),
       );
       if (activeConversationId === convId) {
-        selectConvSeqRef.current += 1;
-        setStreamResetToken((t) => t + 1);
+        conversationLoadSeqRef.current += 1;
+        setStreamResetToken((token) => token + 1);
         setActiveConversationId(null);
         setMessages([]);
       }
@@ -238,8 +247,8 @@ export default function App() {
       documentId || (selectedScope !== 'all' ? selectedScope : null);
     if (!resolvedDocId) return;
 
-    const matchedDoc = documents.find((d) => d.document_id === resolvedDocId);
-    setJumpKey((k) => k + 1);
+    const matchedDoc = documents.find((doc) => doc.document_id === resolvedDocId);
+    setJumpKey((key) => key + 1);
     setViewerState({
       documentId: resolvedDocId,
       fileName: fileName || matchedDoc?.file_name || 'Document.pdf',
@@ -297,9 +306,7 @@ export default function App() {
       )}
 
       <div className={`workspace-grid ${isViewerOpen ? 'with-viewer' : ''}`}>
-        <div
-          className={`sidebar-drawer ${isMobileSidebarOpen ? 'open' : ''}`}
-        >
+        <div className={`sidebar-drawer ${isMobileSidebarOpen ? 'open' : ''}`}>
           <Sidebar
             conversations={conversations}
             activeConversationId={activeConversationId}

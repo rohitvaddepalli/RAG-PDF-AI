@@ -6,6 +6,36 @@ import re
 DEFAULT_CHUNK_SIZE: int = 650
 DEFAULT_CHUNK_OVERLAP: int = 100
 
+# Prefer paragraph and sentence boundaries before falling back to spaces.
+_SPLIT_DELIMITERS = ("\n\n", "\n", ". ", "? ", "! ", "; ", " ")
+# Ignore delimiters in the first 40% of a window to avoid tiny trailing chunks.
+_MIN_SPLIT_RATIO = 0.4
+
+
+def _validate_chunk_params(chunk_size: int, chunk_overlap: int) -> None:
+    """Reject invalid chunking configurations before splitting text."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be greater than 0")
+    if chunk_overlap < 0:
+        raise ValueError("chunk_overlap must be non-negative")
+    if chunk_overlap >= chunk_size:
+        raise ValueError("chunk_overlap must be less than chunk_size")
+
+
+def _find_natural_split_index(
+    window: str, chunk_size: int, chunk_overlap: int = 0
+) -> int:
+    """Return an advancing split offset inside `window`, or -1."""
+    min_split_offset = max(int(chunk_size * _MIN_SPLIT_RATIO), chunk_overlap)
+    for delimiter in _SPLIT_DELIMITERS:
+        delimiter_index = window.rfind(delimiter)
+        if delimiter_index == -1:
+            continue
+        split_offset = delimiter_index + len(delimiter)
+        if split_offset > min_split_offset:
+            return split_offset
+    return -1
+
 
 def split_text_recursive(
     text: str,
@@ -13,9 +43,13 @@ def split_text_recursive(
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
 ) -> List[str]:
     """
-    Split a block of text into chunks of approx chunk_size characters with overlap.
-    Splits naturally along paragraph breaks, sentence breaks, spaces, or character boundaries.
+    Split text into overlapping chunks of roughly `chunk_size` characters.
+
+    Prefers natural paragraph, sentence, and whitespace boundaries before
+    falling back to a hard character cut.
     """
+    _validate_chunk_params(chunk_size, chunk_overlap)
+
     if not text or not text.strip():
         return []
 
@@ -25,36 +59,36 @@ def split_text_recursive(
 
     chunks: List[str] = []
     start = 0
-    text_len = len(cleaned_text)
+    text_length = len(cleaned_text)
 
-    while start < text_len:
-        end = start + chunk_size
-        if end >= text_len:
-            chunks.append(cleaned_text[start:].strip())
+    while start < text_length:
+        window_end = start + chunk_size
+        if window_end >= text_length:
+            trailing_chunk = cleaned_text[start:].strip()
+            if trailing_chunk:
+                chunks.append(trailing_chunk)
             break
 
-        slice_window = cleaned_text[start:end]
-        split_pos = -1
-
-        for delimiter in ["\n\n", "\n", ". ", "? ", "! ", "; ", " "]:
-            last_idx = slice_window.rfind(delimiter)
-            if last_idx > int(chunk_size * 0.4):
-                split_pos = last_idx + len(delimiter)
-                break
-
-        if split_pos != -1:
-            chunk = cleaned_text[start : start + split_pos].strip()
-            if chunk:
-                chunks.append(chunk)
-            start = start + split_pos - chunk_overlap
+        split_offset = _find_natural_split_index(
+            cleaned_text[start:window_end], chunk_size, chunk_overlap
+        )
+        if split_offset != -1 and split_offset > chunk_overlap:
+            chunk_end = start + split_offset
         else:
-            chunks.append(cleaned_text[start:end].strip())
-            start = end - chunk_overlap
+            chunk_end = window_end
+        chunk = cleaned_text[start:chunk_end].strip()
+        if chunk:
+            chunks.append(chunk)
 
-        if start <= 0 or start >= text_len:
-            break
+        next_start = chunk_end - chunk_overlap
+        if next_start <= start or next_start >= text_length:
+            raise RuntimeError(
+                f"Chunking boundary failed to advance: start={start}, "
+                f"next_start={next_start}, text_length={text_length}"
+            )
+        start = next_start
 
-    return [c for c in chunks if c]
+    return chunks
 
 
 def chunk_pages(
@@ -71,20 +105,15 @@ def chunk_pages(
         chunk_overlap: Number of characters to overlap between adjacent chunks.
 
     Returns:
-        List of dicts: [
-            {
-                "chunk_id": str,
-                "page": int,
-                "text": str,
-                "char_count": int,
-            }
-        ]
+        List of dicts containing `chunk_id`, `page`, `text`, and `char_count`.
     """
+    _validate_chunk_params(chunk_size, chunk_overlap)
+
     all_chunks: List[Dict[str, Any]] = []
 
-    for page_dict in pages:
-        page_num = page_dict.get("page_number", 1)
-        raw_text = page_dict.get("text", "")
+    for page in pages:
+        page_number = page.get("page_number", 1)
+        raw_text = page.get("text", "")
         if not raw_text or not raw_text.strip():
             continue
 
@@ -94,10 +123,10 @@ def chunk_pages(
             chunk_overlap=chunk_overlap,
         )
 
-        for idx, chunk_text in enumerate(page_chunks):
+        for chunk_index, chunk_text in enumerate(page_chunks):
             all_chunks.append({
-                "chunk_id": f"p{page_num}_c{idx}",
-                "page": page_num,
+                "chunk_id": f"p{page_number}_c{chunk_index}",
+                "page": page_number,
                 "text": chunk_text,
                 "char_count": len(chunk_text),
             })

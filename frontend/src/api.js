@@ -3,40 +3,44 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000
 /**
  * Extract a human-readable error message from a failed Fetch Response.
  */
-async function parseErrorDetail(res, fallback = 'Request failed') {
+async function parseErrorDetail(response, fallback = 'Request failed') {
+  let responseText;
   try {
-    const text = await res.text();
-    if (!text) return fallback;
-
-    try {
-      const errJson = JSON.parse(text);
-      if (typeof errJson?.detail === 'string' && errJson.detail.trim()) {
-        return errJson.detail;
-      }
-      if (Array.isArray(errJson?.detail) && errJson.detail.length > 0) {
-        return errJson.detail.map((item) => item?.msg || String(item)).join('; ');
-      }
-      if (typeof errJson?.message === 'string' && errJson.message.trim()) {
-        return errJson.message;
-      }
-      return fallback;
-    } catch {
-      return text;
-    }
+    responseText = await response.text();
   } catch {
     return fallback;
   }
+
+  if (!responseText) return fallback;
+
+  let parsedBody;
+  try {
+    parsedBody = JSON.parse(responseText);
+  } catch {
+    return responseText;
+  }
+
+  if (typeof parsedBody?.detail === 'string' && parsedBody.detail.trim()) {
+    return parsedBody.detail;
+  }
+  if (Array.isArray(parsedBody?.detail) && parsedBody.detail.length > 0) {
+    return parsedBody.detail.map((item) => item?.msg || String(item)).join('; ');
+  }
+  if (typeof parsedBody?.message === 'string' && parsedBody.message.trim()) {
+    return parsedBody.message;
+  }
+  return fallback;
 }
 
 /**
  * Execute a fetch request and parse JSON or throw a descriptive Error.
  */
 async function requestJson(path, options, fallbackError) {
-  const res = await fetch(`${API_BASE_URL}${path}`, options);
-  if (!res.ok) {
-    throw new Error(await parseErrorDetail(res, fallbackError));
+  const response = await fetch(`${API_BASE_URL}${path}`, options);
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, fallbackError));
   }
-  return await res.json();
+  return await response.json();
 }
 
 /**
@@ -166,6 +170,49 @@ export async function askQuestion(documentId, question, topK = 4) {
   );
 }
 
+function buildAskStreamPayload({ documentId, documentIds, question, conversationId, topK }) {
+  const payload = {
+    question: question.trim(),
+    top_k: topK,
+  };
+  if (documentId) payload.document_id = documentId;
+  if (Array.isArray(documentIds) && documentIds.length > 0) {
+    payload.document_ids = documentIds;
+  }
+  if (conversationId) payload.conversation_id = conversationId;
+  return payload;
+}
+
+/**
+ * Read SSE frames from a ReadableStreamDefaultReader until EOF or an error event.
+ */
+async function consumeSseStream(reader, onFrame) {
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n');
+      if (buffer.trim()) {
+        onFrame(buffer);
+      }
+      return;
+    }
+
+    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
+
+    let frameEndIndex = buffer.indexOf('\n\n');
+    while (frameEndIndex !== -1) {
+      const rawFrame = buffer.slice(0, frameEndIndex);
+      buffer = buffer.slice(frameEndIndex + 2);
+      const shouldStop = onFrame(rawFrame);
+      if (shouldStop) return;
+      frameEndIndex = buffer.indexOf('\n\n');
+    }
+  }
+}
+
 /**
  * Stream a grounded answer over Server-Sent Events (`POST /api/ask/stream`).
  */
@@ -181,19 +228,17 @@ export async function askQuestionStream({
   onError,
   signal,
 }) {
-  const payload = {
-    question: question.trim(),
-    top_k: topK,
-  };
-  if (documentId) payload.document_id = documentId;
-  if (Array.isArray(documentIds) && documentIds.length > 0) {
-    payload.document_ids = documentIds;
-  }
-  if (conversationId) payload.conversation_id = conversationId;
+  const payload = buildAskStreamPayload({
+    documentId,
+    documentIds,
+    question,
+    conversationId,
+    topK,
+  });
 
   let reader;
   try {
-    const res = await fetch(`${API_BASE_URL}/api/ask/stream`, {
+    const response = await fetch(`${API_BASE_URL}/api/ask/stream`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -203,24 +248,21 @@ export async function askQuestionStream({
       signal,
     });
 
-    if (!res.ok) {
-      throw new Error(await parseErrorDetail(res, 'Failed to stream answer'));
+    if (!response.ok) {
+      throw new Error(await parseErrorDetail(response, 'Failed to stream answer'));
     }
-
-    if (!res.body) {
+    if (!response.body) {
       throw new Error('Streaming response body is unavailable');
     }
 
-    reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
+    reader = response.body.getReader();
     let donePayload = null;
     let streamError = null;
 
-    const dispatchFrame = (rawFrame) => {
-      if (!rawFrame || !rawFrame.trim()) return;
+    const handleFrame = (rawFrame) => {
+      if (!rawFrame || !rawFrame.trim()) return false;
       const parsed = parseSseFrame(rawFrame);
-      if (!parsed) return;
+      if (!parsed) return false;
 
       const { event, data } = parsed;
       if (event === 'meta') {
@@ -232,39 +274,16 @@ export async function askQuestionStream({
         onDone?.(data);
       } else if (event === 'error') {
         streamError = new Error(data?.detail || 'Streaming error');
+        return true;
       }
+      return false;
     };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) {
-        buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n');
-        if (buffer.trim()) {
-          dispatchFrame(buffer);
-        }
-        break;
-      }
-
-      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
-
-      let boundaryIndex = buffer.indexOf('\n\n');
-      while (boundaryIndex !== -1) {
-        const rawFrame = buffer.slice(0, boundaryIndex);
-        buffer = buffer.slice(boundaryIndex + 2);
-        dispatchFrame(rawFrame);
-        if (streamError) break;
-        boundaryIndex = buffer.indexOf('\n\n');
-      }
-
-      if (streamError) {
-        throw streamError;
-      }
-    }
+    await consumeSseStream(reader, handleFrame);
 
     if (streamError) {
       throw streamError;
     }
-
     return donePayload;
   } catch (err) {
     if (err?.name === 'AbortError') {
@@ -280,7 +299,7 @@ export async function askQuestionStream({
       try {
         reader.releaseLock();
       } catch {
-        // Reader may already be closed/released.
+        // Reader may already be closed or released.
       }
     }
   }

@@ -15,22 +15,28 @@ const STOP_WORDS = new Set([
   'when', 'where', 'which', 'who', 'what', 'how', 'more', 'most', 'also',
 ]);
 
+const HORIZONTAL_PADDING_PX = 36;
+const MIN_VIEWPORT_SCALE = 0.5;
+const MAX_VIEWPORT_SCALE = 2.0;
+
 function normalizeText(value) {
   return (value || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function extractContentKeywords(normalizedText) {
+  return normalizedText
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((word) => word.length >= 4 && !STOP_WORDS.has(word));
 }
 
 function extractHighlightTokens(highlightText) {
   const normalized = normalizeText(highlightText);
   if (!normalized) return { full: '', keywords: [] };
 
-  const words = normalized
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length >= 4 && !STOP_WORDS.has(w));
-
   return {
     full: normalized,
-    keywords: Array.from(new Set(words)),
+    keywords: Array.from(new Set(extractContentKeywords(normalized))),
   };
 }
 
@@ -43,24 +49,51 @@ function isSpanHighlighted(itemText, highlightTokens) {
     return true;
   }
 
-  const itemWords = cleanItem
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length >= 4 && !STOP_WORDS.has(w));
-
+  const itemWords = extractContentKeywords(cleanItem);
   if (itemWords.length === 0) return false;
 
-  let matchCount = 0;
-  for (const word of itemWords) {
-    if (highlightTokens.keywords.includes(word)) {
-      matchCount += 1;
-    }
-  }
+  const matchCount = itemWords.filter((word) =>
+    highlightTokens.keywords.includes(word),
+  ).length;
 
   if (itemWords.length === 1) {
     return matchCount === 1 && itemWords[0].length >= 5;
   }
   return matchCount >= 2 || (matchCount >= 1 && cleanItem.length >= 12);
+}
+
+function calculateFitScale(containerWidth, basePageWidth) {
+  const availableWidth = Math.max(280, containerWidth - HORIZONTAL_PADDING_PX);
+  const rawScale = availableWidth / basePageWidth;
+  return Math.max(MIN_VIEWPORT_SCALE, Math.min(MAX_VIEWPORT_SCALE, rawScale));
+}
+
+function buildTextOverlays(textItems, viewport, highlightTokens, pageNumber) {
+  const overlays = [];
+
+  for (let i = 0; i < textItems.length; i++) {
+    const item = textItems[i];
+    if (!item?.str || !item.str.trim()) continue;
+
+    const transformedMatrix = pdfjsLib.Util.transform(viewport.transform, item.transform);
+    const fontHeight =
+      Math.hypot(transformedMatrix[2], transformedMatrix[3]) ||
+      Math.hypot(transformedMatrix[0], transformedMatrix[1]) ||
+      12;
+
+    overlays.push({
+      id: `${pageNumber}-${i}`,
+      str: item.str,
+      left: transformedMatrix[4],
+      top: transformedMatrix[5] - fontHeight,
+      width: Math.max(4, (item.width || 0) * viewport.scale),
+      height: Math.max(10, fontHeight * 1.15),
+      fontSize: fontHeight,
+      highlighted: isSpanHighlighted(item.str, highlightTokens),
+    });
+  }
+
+  return overlays;
 }
 
 export default function PdfViewer({
@@ -96,6 +129,7 @@ export default function PdfViewer({
   const loadingDoc = Boolean(documentId && docState.docId !== documentId);
   const error = docState.docId === documentId ? docState.error || renderError : null;
 
+  // Sync displayed page during render whenever a citation jump targets a page or document.
   if (
     targetPage !== prevTargetPage ||
     jumpKey !== prevJumpKey ||
@@ -104,8 +138,8 @@ export default function PdfViewer({
     setPrevTargetPage(targetPage);
     setPrevJumpKey(jumpKey);
     setPrevDocId(documentId);
-    const next = Math.max(1, targetPage || 1);
-    setPageNumber(numPages > 0 ? Math.min(next, numPages) : next);
+    const nextPage = Math.max(1, targetPage || 1);
+    setPageNumber(numPages > 0 ? Math.min(nextPage, numPages) : nextPage);
   }
 
   const effectivePageNumber =
@@ -113,18 +147,18 @@ export default function PdfViewer({
 
   // Measure available width for responsive PDF scaling.
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
+    const containerEl = containerRef.current;
+    if (!containerEl) return;
 
     const updateWidth = () => {
-      if (el.clientWidth > 0) {
-        setContainerWidth(el.clientWidth);
+      if (containerEl.clientWidth > 0) {
+        setContainerWidth(containerEl.clientWidth);
       }
     };
 
     updateWidth();
     const observer = new ResizeObserver(updateWidth);
-    observer.observe(el);
+    observer.observe(containerEl);
     return () => observer.disconnect();
   }, []);
 
@@ -138,17 +172,17 @@ export default function PdfViewer({
     const loadingTask = pdfjsLib.getDocument(url);
 
     loadingTask.promise
-      .then((doc) => {
+      .then((loadedPdf) => {
         if (cancelled) {
-          Promise.resolve(doc.destroy()).catch(() => {});
+          Promise.resolve(loadedPdf.destroy()).catch(() => {});
           return;
         }
-        loadedDoc = doc;
+        loadedDoc = loadedPdf;
         setRenderError(null);
         setDocState({
           docId: documentId,
-          pdfDoc: doc,
-          numPages: doc.numPages,
+          pdfDoc: loadedPdf,
+          numPages: loadedPdf.numPages,
           error: null,
         });
       })
@@ -187,8 +221,7 @@ export default function PdfViewer({
         setRenderError(null);
 
         const baseViewport = page.getViewport({ scale: 1 });
-        const availableWidth = Math.max(280, containerWidth - 36);
-        const scale = Math.max(0.5, Math.min(2.0, availableWidth / baseViewport.width));
+        const scale = calculateFitScale(containerWidth, baseViewport.width);
         const viewport = page.getViewport({ scale });
 
         const canvas = canvasRef.current;
@@ -205,9 +238,8 @@ export default function PdfViewer({
           height: Math.floor(viewport.height),
         });
 
-        const context = canvas.getContext('2d');
         const renderContext = {
-          canvasContext: context,
+          canvasContext: canvas.getContext('2d'),
           viewport,
           transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null,
         };
@@ -220,32 +252,9 @@ export default function PdfViewer({
         if (cancelled) return;
 
         const highlightTokens = extractHighlightTokens(highlightText);
-        const overlays = [];
-
-        for (let i = 0; i < textContent.items.length; i++) {
-          const item = textContent.items[i];
-          if (!item?.str || !item.str.trim()) continue;
-
-          const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-          const fontHeight = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
-          const left = tx[4];
-          const top = tx[5] - fontHeight;
-          const width = Math.max(4, (item.width || 0) * viewport.scale);
-          const height = Math.max(10, fontHeight * 1.15);
-
-          overlays.push({
-            id: `${effectivePageNumber}-${i}`,
-            str: item.str,
-            left,
-            top,
-            width,
-            height,
-            fontSize: fontHeight,
-            highlighted: isSpanHighlighted(item.str, highlightTokens),
-          });
-        }
-
-        setTextOverlays(overlays);
+        setTextOverlays(
+          buildTextOverlays(textContent.items, viewport, highlightTokens, effectivePageNumber),
+        );
       } catch (err) {
         if (cancelled || err?.name === 'RenderingCancelledException') {
           return;

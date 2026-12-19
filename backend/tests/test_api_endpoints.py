@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import settings
-from app.main import app
+from app.main import _resolve_document_pdf_path, app
 from app.services.db_service import db_service
 from app.services.embedding_service import embedding_service
 from app.services.retrieval_service import document_store
@@ -306,3 +306,71 @@ def test_ask_stream_and_conversation_persistence(client, monkeypatch):
     assert del_conv_res.status_code == 200
     assert del_conv_res.json() == {"deleted": True, "conversation_id": conv_id}
     assert client.get(f"/api/conversations/{conv_id}").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "malicious_id",
+    [
+        "bad.id",
+        "foo..bar",
+        "..%5Csecret",
+        "doc%20with%20spaces",
+    ],
+)
+def test_document_file_and_delete_reject_invalid_document_ids(client, malicious_id):
+    file_res = client.get(f"/api/documents/{malicious_id}/file")
+    assert file_res.status_code == 400
+    assert "invalid document id" in file_res.json()["detail"].lower()
+
+    del_res = client.delete(f"/api/documents/{malicious_id}")
+    assert del_res.status_code == 400
+    assert "invalid document id" in del_res.json()["detail"].lower()
+
+
+@pytest.mark.parametrize(
+    "malicious_id",
+    [
+        "",
+        "..",
+        "../../etc/passwd",
+        "..\\..\\secret",
+        "sub/doc",
+    ],
+)
+def test_resolve_document_pdf_path_rejects_traversal_inputs(malicious_id):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as exc_info:
+        _resolve_document_pdf_path(malicious_id)
+    assert exc_info.value.status_code == 400
+
+
+def test_document_file_and_delete_reject_resolved_path_outside_pdf_dir(client, tmp_path, monkeypatch):
+    outside_file = tmp_path / "outside.pdf"
+    outside_file.write_bytes(b"%PDF-1.4 outside")
+
+    pdf_bytes = create_dummy_pdf("Containment test content.")
+    upload_res = client.post(
+        "/api/upload",
+        files={"file": ("containment.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert upload_res.status_code == 201
+    doc_id = upload_res.json()["document_id"]
+
+    real_realpath = __import__("os").path.realpath
+
+    def fake_realpath(path):
+        if str(path).endswith(f"{doc_id}.pdf"):
+            return str(outside_file)
+        return real_realpath(path)
+
+    monkeypatch.setattr("app.main.os.path.realpath", fake_realpath)
+
+    file_res = client.get(f"/api/documents/{doc_id}/file")
+    assert file_res.status_code == 400
+    assert "invalid document file path" in file_res.json()["detail"].lower()
+
+    del_res = client.delete(f"/api/documents/{doc_id}")
+    assert del_res.status_code == 400
+    assert "invalid document file path" in del_res.json()["detail"].lower()
+    assert outside_file.exists()

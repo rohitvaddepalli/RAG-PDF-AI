@@ -10,18 +10,149 @@ import {
   AlertCircle,
   CheckCircle2,
 } from 'lucide-react';
-
-function formatTimestamp(ts) {
-  if (!ts) return '';
-  const ms = typeof ts === 'number' && ts < 1e12 ? ts * 1000 : ts;
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
-}
+import { formatShortDate, isDocumentPending, isDocumentReady } from '../utils';
 
 function getProgressPercent(processedPages, pageCount) {
   if (!pageCount || pageCount <= 0) return 0;
   return Math.min(100, Math.max(0, Math.round(((processedPages || 0) / pageCount) * 100)));
+}
+
+function getProcessingLabel(doc, progressPercent) {
+  if (doc.page_count > 0) {
+    return `${doc.processed_pages || 0}/${doc.page_count} pages (${progressPercent}%)`;
+  }
+  return doc.status === 'queued' ? 'Queued...' : 'Processing...';
+}
+
+function handleRowKeyDown(event, onActivate) {
+  // Ignore key presses originating from nested buttons (e.g., delete).
+  if (event.target !== event.currentTarget) return;
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    onActivate?.();
+  }
+}
+
+function ConversationListItem({ conversation, isActive, onSelect, onDelete }) {
+  const conversationId = conversation.id ?? conversation.conversation_id;
+  const title = conversation.title || 'New conversation';
+  const dateLabel = formatShortDate(conversation.updated_at);
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      aria-current={isActive ? 'page' : undefined}
+      className={`sidebar-item conversation-item ${isActive ? 'active' : ''}`}
+      onClick={() => onSelect?.(conversationId)}
+      onKeyDown={(event) => handleRowKeyDown(event, () => onSelect?.(conversationId))}
+    >
+      <MessageSquare size={15} className="sidebar-item-icon" />
+      <div className="sidebar-item-content">
+        <span className="sidebar-item-title" title={title}>
+          {title}
+        </span>
+        {dateLabel && <span className="sidebar-item-meta">{dateLabel}</span>}
+      </div>
+      <button
+        type="button"
+        className="sidebar-delete-btn"
+        title="Delete conversation"
+        aria-label={`Delete conversation ${conversation.title || 'thread'}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          onDelete?.(conversationId);
+        }}
+      >
+        <Trash2 size={14} />
+      </button>
+    </div>
+  );
+}
+
+function DocumentStatusIcon({ isProcessing, isFailed, isCompleted }) {
+  if (isProcessing) return <Loader2 size={15} className="sidebar-item-icon spinner" />;
+  if (isFailed) return <AlertCircle size={15} className="sidebar-item-icon error-icon" />;
+  if (isCompleted) return <CheckCircle2 size={15} className="sidebar-item-icon success-icon" />;
+  return <FileText size={15} className="sidebar-item-icon" />;
+}
+
+function DocumentListItem({ doc, isSelected, onSelect, onDelete }) {
+  const isCompleted = isDocumentReady(doc);
+  const isProcessing = isDocumentPending(doc);
+  const isFailed = doc.status === 'failed';
+  const progressPercent = getProgressPercent(doc.processed_pages, doc.page_count);
+  const pageCount = doc.page_count ?? 0;
+  const chunkCount = doc.chunk_count ?? 0;
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      aria-pressed={isSelected}
+      className={`sidebar-item document-item ${isSelected ? 'active' : ''} ${isFailed ? 'failed' : ''}`}
+      onClick={() => onSelect?.(doc.document_id)}
+      onKeyDown={(event) => handleRowKeyDown(event, () => onSelect?.(doc.document_id))}
+    >
+      <DocumentStatusIcon
+        isProcessing={isProcessing}
+        isFailed={isFailed}
+        isCompleted={isCompleted}
+      />
+
+      <div className="sidebar-item-content">
+        <span className="sidebar-item-title" title={doc.file_name}>
+          {doc.file_name || 'Untitled.pdf'}
+        </span>
+
+        {isCompleted && (
+          <span className="sidebar-item-meta">
+            {pageCount} page{pageCount === 1 ? '' : 's'} • {chunkCount} chunk
+            {chunkCount === 1 ? '' : 's'}
+          </span>
+        )}
+
+        {isProcessing && (
+          <div className="doc-progress">
+            <div
+              className="doc-progress-bar"
+              role="progressbar"
+              aria-valuenow={progressPercent}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div
+                className="doc-progress-fill"
+                style={{ width: `${progressPercent}%` }}
+              />
+            </div>
+            <span className="sidebar-item-meta">
+              {getProcessingLabel(doc, progressPercent)}
+            </span>
+          </div>
+        )}
+
+        {isFailed && (
+          <span className="sidebar-item-meta doc-error-text" title={doc.error_message}>
+            {doc.error_message || 'Processing failed'}
+          </span>
+        )}
+      </div>
+
+      <button
+        type="button"
+        className="sidebar-delete-btn"
+        title="Delete document"
+        aria-label={`Delete document ${doc.file_name || 'PDF'}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          onDelete?.(doc.document_id);
+        }}
+      >
+        <Trash2 size={14} />
+      </button>
+    </div>
+  );
 }
 
 export default function Sidebar({
@@ -39,25 +170,16 @@ export default function Sidebar({
 }) {
   const fileInputRef = useRef(null);
 
-  const completedDocs = documents.filter(
-    (doc) => doc.status === 'completed' || doc.status === 'ready',
-  );
+  const completedDocs = documents.filter(isDocumentReady);
   const hasCompletedDocs = completedDocs.length > 0;
 
-  const handleFileChange = (e) => {
-    const file = e.target.files?.[0];
+  const handleFileChange = (event) => {
+    const file = event.target.files?.[0];
     if (file) {
       onUploadFile?.(file);
     }
-    e.target.value = '';
-  };
-
-  const handleRowKeyDown = (e, callback) => {
-    if (e.target !== e.currentTarget) return;
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      callback?.();
-    }
+    // Clear input so selecting the same file again still triggers onChange.
+    event.target.value = '';
   };
 
   return (
@@ -83,41 +205,16 @@ export default function Sidebar({
           {conversations.length === 0 ? (
             <p className="sidebar-empty">No conversations yet. Start a new chat.</p>
           ) : (
-            conversations.map((conv) => {
-              const convId = conv.id ?? conv.conversation_id;
-              const isActive = convId === activeConversationId;
-              const timestamp = formatTimestamp(conv.updated_at);
-
+            conversations.map((conversation) => {
+              const conversationId = conversation.id ?? conversation.conversation_id;
               return (
-                <div
-                  key={convId}
-                  role="button"
-                  tabIndex={0}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`sidebar-item conversation-item ${isActive ? 'active' : ''}`}
-                  onClick={() => onSelectConversation?.(convId)}
-                  onKeyDown={(e) => handleRowKeyDown(e, () => onSelectConversation?.(convId))}
-                >
-                  <MessageSquare size={15} className="sidebar-item-icon" />
-                  <div className="sidebar-item-content">
-                    <span className="sidebar-item-title" title={conv.title || 'New conversation'}>
-                      {conv.title || 'New conversation'}
-                    </span>
-                    {timestamp && <span className="sidebar-item-meta">{timestamp}</span>}
-                  </div>
-                  <button
-                    type="button"
-                    className="sidebar-delete-btn"
-                    title="Delete conversation"
-                    aria-label={`Delete conversation ${conv.title || 'thread'}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDeleteConversation?.(convId);
-                    }}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
+                <ConversationListItem
+                  key={conversationId}
+                  conversation={conversation}
+                  isActive={conversationId === activeConversationId}
+                  onSelect={onSelectConversation}
+                  onDelete={onDeleteConversation}
+                />
               );
             })
           )}
@@ -172,91 +269,15 @@ export default function Sidebar({
           {documents.length === 0 ? (
             <p className="sidebar-empty">Upload a PDF to build your library.</p>
           ) : (
-            documents.map((doc) => {
-              const isSelected = selectedScope === doc.document_id;
-              const isCompleted = doc.status === 'completed' || doc.status === 'ready';
-              const isProcessing = doc.status === 'processing' || doc.status === 'queued';
-              const isFailed = doc.status === 'failed';
-              const progressPct = getProgressPercent(doc.processed_pages, doc.page_count);
-
-              return (
-                <div
-                  key={doc.document_id}
-                  role="button"
-                  tabIndex={0}
-                  aria-pressed={isSelected}
-                  className={`sidebar-item document-item ${isSelected ? 'active' : ''} ${isFailed ? 'failed' : ''}`}
-                  onClick={() => onSelectScope?.(doc.document_id)}
-                  onKeyDown={(e) => handleRowKeyDown(e, () => onSelectScope?.(doc.document_id))}
-                >
-                  {isProcessing ? (
-                    <Loader2 size={15} className="sidebar-item-icon spinner" />
-                  ) : isFailed ? (
-                    <AlertCircle size={15} className="sidebar-item-icon error-icon" />
-                  ) : isCompleted ? (
-                    <CheckCircle2 size={15} className="sidebar-item-icon success-icon" />
-                  ) : (
-                    <FileText size={15} className="sidebar-item-icon" />
-                  )}
-
-                  <div className="sidebar-item-content">
-                    <span className="sidebar-item-title" title={doc.file_name}>
-                      {doc.file_name || 'Untitled.pdf'}
-                    </span>
-
-                    {isCompleted && (
-                      <span className="sidebar-item-meta">
-                        {doc.page_count ?? 0} page{doc.page_count === 1 ? '' : 's'} •{' '}
-                        {doc.chunk_count ?? 0} chunk{doc.chunk_count === 1 ? '' : 's'}
-                      </span>
-                    )}
-
-                    {isProcessing && (
-                      <div className="doc-progress">
-                        <div
-                          className="doc-progress-bar"
-                          role="progressbar"
-                          aria-valuenow={progressPct}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                        >
-                          <div
-                            className="doc-progress-fill"
-                            style={{ width: `${progressPct}%` }}
-                          />
-                        </div>
-                        <span className="sidebar-item-meta">
-                          {doc.page_count > 0
-                            ? `${doc.processed_pages || 0}/${doc.page_count} pages (${progressPct}%)`
-                            : doc.status === 'queued'
-                              ? 'Queued...'
-                              : 'Processing...'}
-                        </span>
-                      </div>
-                    )}
-
-                    {isFailed && (
-                      <span className="sidebar-item-meta doc-error-text" title={doc.error_message}>
-                        {doc.error_message || 'Processing failed'}
-                      </span>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    className="sidebar-delete-btn"
-                    title="Delete document"
-                    aria-label={`Delete document ${doc.file_name || 'PDF'}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDeleteDocument?.(doc.document_id);
-                    }}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              );
-            })
+            documents.map((doc) => (
+              <DocumentListItem
+                key={doc.document_id}
+                doc={doc}
+                isSelected={selectedScope === doc.document_id}
+                onSelect={onSelectScope}
+                onDelete={onDeleteDocument}
+              />
+            ))
           )}
         </div>
       </section>

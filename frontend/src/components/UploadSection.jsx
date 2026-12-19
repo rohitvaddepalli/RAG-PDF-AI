@@ -1,45 +1,60 @@
 import React, { useState, useRef } from 'react';
 import { UploadCloud, FileText, CheckCircle2, AlertCircle, Loader2, RotateCcw } from 'lucide-react';
 
-export default function UploadSection({ onUploadSuccess, documentInfo, onReset, isUploading, setIsUploading, error, setError }) {
+const MAX_FILE_SIZE_MB = 20;
+const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
+
+function isPdfFile(file) {
+  return file.name.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf';
+}
+
+export default function UploadSection({
+  onUploadSuccess,
+  documentInfo,
+  onReset,
+  isUploading,
+  setIsUploading,
+  error,
+  setError,
+}) {
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef(null);
 
-  const handleDragOver = (e) => {
-    e.preventDefault();
+  const handleDragOver = (event) => {
+    event.preventDefault();
     setIsDragging(true);
   };
 
-  const handleDragLeave = (e) => {
-    e.preventDefault();
+  const handleDragLeave = (event) => {
+    event.preventDefault();
     setIsDragging(false);
   };
 
-  const handleDrop = (e) => {
-    e.preventDefault();
+  const handleDrop = (event) => {
+    event.preventDefault();
     setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      processFile(e.dataTransfer.files[0]);
+    const droppedFile = event.dataTransfer.files?.[0];
+    if (droppedFile) {
+      processFile(droppedFile);
     }
   };
 
-  const handleFileInput = (e) => {
-    if (e.target.files && e.target.files.length > 0) {
-      processFile(e.target.files[0]);
+  const handleFileInput = (event) => {
+    const selectedFile = event.target.files?.[0];
+    if (selectedFile) {
+      processFile(selectedFile);
     }
   };
 
   const processFile = async (file) => {
     setError(null);
 
-    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+    if (!isPdfFile(file)) {
       setError('Please upload a valid PDF file (.pdf).');
       return;
     }
-
-    const maxSize = 20 * 1024 * 1024;
-    if (file.size > maxSize) {
-      setError('File size exceeds the 20 MB limit.');
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setError(`File size exceeds the ${MAX_FILE_SIZE_MB} MB limit.`);
       return;
     }
 
@@ -63,7 +78,7 @@ export default function UploadSection({ onUploadSuccess, documentInfo, onReset, 
           <FileText className="icon" size={20} />
           1. Upload PDF Document
         </h2>
-        <span className="badge">Max 20MB</span>
+        <span className="badge">Max {MAX_FILE_SIZE_MB}MB</span>
       </div>
 
       {error && (

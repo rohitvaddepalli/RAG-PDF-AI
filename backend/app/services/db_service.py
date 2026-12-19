@@ -25,7 +25,12 @@ def _sanitize_fts_query(query: str) -> str:
 
 
 def _scope_matches_document(scope_key: str, doc_id: str) -> bool:
-    """Return True if a cache scope key covers the given document ID."""
+    """
+    Return True if a cache scope key includes `doc_id`.
+
+    Examples: "__all__" matches every doc; "doc1,doc2" matches "doc1" and "doc2"
+    but not "doc10".
+    """
     if scope_key in ("all", "__all__", "*") or scope_key == doc_id:
         return True
     tokens = {
@@ -65,6 +70,21 @@ def _row_to_chunk(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
+def _row_to_section_summary(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "doc_id": row["doc_id"],
+        "document_id": row["doc_id"],
+        "file_name": row["file_name"],
+        "section_index": row["section_index"],
+        "start_page": row["start_page"],
+        "end_page": row["end_page"],
+        "title": row["title"],
+        "summary": row["summary"],
+        "created_at": row["created_at"],
+    }
+
+
 def _row_to_message(row: sqlite3.Row) -> Dict[str, Any]:
     sources_raw = row["sources_json"]
     return {
@@ -75,6 +95,43 @@ def _row_to_message(row: sqlite3.Row) -> Dict[str, Any]:
         "sources": json.loads(sources_raw) if sources_raw is not None else None,
         "created_at": row["created_at"],
     }
+
+
+def _allocate_round_robin_quotas(
+    doc_order: List[str],
+    available_counts: Dict[str, int],
+    total_limit: int,
+) -> Dict[str, int]:
+    """Distribute `total_limit` summary slots fairly across documents in round-robin order."""
+    quotas = {doc_id: 0 for doc_id in doc_order}
+    remaining = total_limit
+
+    while remaining > 0:
+        allocated_this_round = False
+        for doc_id in doc_order:
+            if remaining == 0:
+                break
+            if quotas[doc_id] < available_counts[doc_id]:
+                quotas[doc_id] += 1
+                remaining -= 1
+                allocated_this_round = True
+        if not allocated_this_round:
+            break
+
+    return quotas
+
+
+def _sample_evenly(items: List[Dict[str, Any]], count: int) -> List[Dict[str, Any]]:
+    """Pick `count` evenly spaced items spanning the first through last entry."""
+    if count <= 0:
+        return []
+    if count >= len(items):
+        return list(items)
+    if count == 1:
+        return [items[0]]
+
+    indices = [round(i * (len(items) - 1) / (count - 1)) for i in range(count)]
+    return [items[idx] for idx in indices]
 
 
 class DatabaseService:
@@ -240,10 +297,10 @@ class DatabaseService:
             ("chunk_count", chunk_count),
             ("error_message", error_message),
         )
-        for col, val in optional_updates:
-            if val is not None:
-                fields.append(f"{col} = ?")
-                params.append(val)
+        for column_name, value in optional_updates:
+            if value is not None:
+                fields.append(f"{column_name} = ?")
+                params.append(value)
         params.append(doc_id)
 
         with self._lock:
@@ -289,6 +346,7 @@ class DatabaseService:
                     "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE doc_id = ?)",
                     (doc_id,),
                 )
+                # Soft-delete chunks so rowid references stay valid until vector index compaction.
                 conn.execute(
                     "UPDATE chunks SET is_deleted = 1 WHERE doc_id = ?",
                     (doc_id,),
@@ -322,20 +380,22 @@ class DatabaseService:
                     chunk_id = str(chunk.get("chunk_id") or f"c{idx}")
                     page = int(chunk.get("page", 1))
                     char_count = int(chunk.get("char_count", len(text)))
-                    raw_emb = chunk.get("embedding_blob")
-                    if raw_emb is None and isinstance(chunk.get("embedding"), (bytes, bytearray, memoryview)):
-                        raw_emb = bytes(chunk["embedding"])
+                    raw_embedding = chunk.get("embedding_blob")
+                    if raw_embedding is None and isinstance(
+                        chunk.get("embedding"), (bytes, bytearray, memoryview)
+                    ):
+                        raw_embedding = bytes(chunk["embedding"])
 
-                    cur = conn.execute(
+                    cursor = conn.execute(
                         """
                         INSERT INTO chunks (
                             doc_id, chunk_id, page, text, char_count,
                             embedding_blob, is_deleted, created_at
                         ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                         """,
-                        (doc_id, chunk_id, page, text, char_count, raw_emb, now),
+                        (doc_id, chunk_id, page, text, char_count, raw_embedding, now),
                     )
-                    rowid = int(cur.lastrowid)
+                    rowid = int(cursor.lastrowid)
                     conn.execute(
                         "INSERT INTO chunks_fts(rowid, text) VALUES (?, ?)",
                         (rowid, text),
@@ -421,6 +481,7 @@ class DatabaseService:
         results: List[Dict[str, Any]] = []
         for row in rows:
             item = _row_to_chunk(row)
+            # SQLite FTS5 bm25() returns more negative values for stronger matches.
             item["score"] = round(-float(row["bm25_raw"]), 6)
             results.append(item)
         return results
@@ -499,56 +560,22 @@ class DatabaseService:
 
         by_doc: Dict[str, List[Dict[str, Any]]] = {}
         for row in rows:
-            item = {
-                "id": row["id"],
-                "doc_id": row["doc_id"],
-                "document_id": row["doc_id"],
-                "file_name": row["file_name"],
-                "section_index": row["section_index"],
-                "start_page": row["start_page"],
-                "end_page": row["end_page"],
-                "title": row["title"],
-                "summary": row["summary"],
-                "created_at": row["created_at"],
-            }
-            by_doc.setdefault(row["doc_id"], []).append(item)
+            by_doc.setdefault(row["doc_id"], []).append(_row_to_section_summary(row))
 
-        if unique_doc_ids is not None:
-            doc_order = [d for d in unique_doc_ids if d in by_doc]
-        else:
-            doc_order = list(by_doc.keys())
-
+        doc_order = (
+            [doc_id for doc_id in unique_doc_ids if doc_id in by_doc]
+            if unique_doc_ids is not None
+            else list(by_doc.keys())
+        )
         if not doc_order:
             return []
 
-        quotas = {doc_id: 0 for doc_id in doc_order}
-        remaining = limit
-        while remaining > 0:
-            progressed = False
-            for doc_id in doc_order:
-                if remaining == 0:
-                    break
-                if quotas[doc_id] < len(by_doc[doc_id]):
-                    quotas[doc_id] += 1
-                    remaining -= 1
-                    progressed = True
-            if not progressed:
-                break
+        available_counts = {doc_id: len(by_doc[doc_id]) for doc_id in doc_order}
+        quotas = _allocate_round_robin_quotas(doc_order, available_counts, limit)
 
         sampled: List[Dict[str, Any]] = []
         for doc_id in doc_order:
-            q = quotas[doc_id]
-            if q <= 0:
-                continue
-            items = by_doc[doc_id]
-            if q >= len(items):
-                sampled.extend(items)
-            elif q == 1:
-                sampled.append(items[0])
-            else:
-                indices = [round(i * (len(items) - 1) / (q - 1)) for i in range(q)]
-                sampled.extend(items[idx] for idx in indices)
-
+            sampled.extend(_sample_evenly(by_doc[doc_id], quotas[doc_id]))
         return sampled[:limit]
 
     def create_conversation(

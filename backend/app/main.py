@@ -1,11 +1,15 @@
 """FastAPI application entrypoint for RAG PDF AI."""
 
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional
 import uuid
+
+import numpy as np
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,6 +38,8 @@ from app.services.pdf_service import PDFExtractionError, extract_pages_from_pdf_
 from app.services.retrieval_service import document_store
 
 _FALLBACK_NOT_FOUND = "I couldn't find this in the document"
+
+_SAFE_DOCUMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 _OVERVIEW_QUERY_RE = re.compile(
     r"\b(summar(y|ize|ise)|overview|takeaways?|main\s+points?|key\s+points?|"
@@ -113,73 +119,69 @@ async def health_check() -> HealthResponse:
     )
 
 
-def _process_upload_sync(filename: str, pdf_bytes: bytes, async_mode: bool):
-    """Persist uploaded PDF bytes and run either synchronous or queued async ingestion."""
-    doc_id = uuid.uuid4().hex
-    pdf_dir = Path(settings.PDF_DIR)
-    pdf_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = pdf_dir / f"{doc_id}.pdf"
-    pdf_path.write_bytes(pdf_bytes)
-
-    if not async_mode and len(pdf_bytes) <= settings.SYNC_UPLOAD_MAX_BYTES:
-        try:
-            pages = extract_pages_from_pdf_bytes(pdf_bytes)
-        except PDFExtractionError as e:
-            pdf_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-        except Exception as e:
-            pdf_path.unlink(missing_ok=True)
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"An unexpected error occurred while parsing the PDF: {str(e)}",
-            )
-
-        chunks = chunk_pages(
-            pages=pages,
-            chunk_size=settings.CHUNK_SIZE,
-            chunk_overlap=settings.CHUNK_OVERLAP,
-        )
-        if not chunks:
-            pdf_path.unlink(missing_ok=True)
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No valid text chunks could be extracted from this document.",
-            )
-
-        try:
-            chunk_texts = [c["text"] for c in chunks]
-            embeddings_matrix = embedding_service.encode_texts(chunk_texts)
-        except Exception as e:
-            pdf_path.unlink(missing_ok=True)
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to compute embeddings: {str(e)}",
-            )
-
-        document_store.add_document(
-            document_id=doc_id,
-            chunks=chunks,
-            embeddings=embeddings_matrix,
-            page_count=len(pages),
-            file_name=filename,
-        )
-        db_service.update_document_status(
-            doc_id=doc_id,
-            status="completed",
-            processed_pages=len(pages),
-            page_count=len(pages),
-            chunk_count=len(chunks),
-        )
-        _persist_sync_section_summaries(doc_id, pages)
-
-        return UploadResponse(
-            document_id=doc_id,
-            page_count=len(pages),
-            chunk_count=len(chunks),
-            file_name=filename,
-            status="completed",
+def _handle_sync_upload(doc_id: str, filename: str, pdf_path: Path, pdf_bytes: bytes) -> UploadResponse:
+    """Parse, chunk, embed, and index a small PDF synchronously."""
+    try:
+        pages = extract_pages_from_pdf_bytes(pdf_bytes)
+    except PDFExtractionError as error:
+        pdf_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error))
+    except Exception as error:
+        pdf_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"An unexpected error occurred while parsing the PDF: {error}",
         )
 
+    chunks = chunk_pages(
+        pages=pages,
+        chunk_size=settings.CHUNK_SIZE,
+        chunk_overlap=settings.CHUNK_OVERLAP,
+    )
+    if not chunks:
+        pdf_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No valid text chunks could be extracted from this document.",
+        )
+
+    try:
+        chunk_texts = [chunk["text"] for chunk in chunks]
+        embeddings_matrix = embedding_service.encode_texts(chunk_texts)
+    except Exception as error:
+        pdf_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to compute embeddings: {error}",
+        )
+
+    document_store.add_document(
+        document_id=doc_id,
+        chunks=chunks,
+        embeddings=embeddings_matrix,
+        page_count=len(pages),
+        file_name=filename,
+    )
+    db_service.update_document_status(
+        doc_id=doc_id,
+        status="completed",
+        processed_pages=len(pages),
+        page_count=len(pages),
+        chunk_count=len(chunks),
+    )
+    _persist_sync_section_summaries(doc_id, pages)
+
+    return UploadResponse(
+        document_id=doc_id,
+        page_count=len(pages),
+        chunk_count=len(chunks),
+        file_name=filename,
+        status="completed",
+    )
+
+
+def _enqueue_async_upload(doc_id: str, filename: str, pdf_path: Path) -> JSONResponse:
+    """Create a processing record and queue background ingestion (HTTP 202)."""
     db_service.create_document(doc_id, filename, status="processing")
     ingestion_service.enqueue_document(doc_id, str(pdf_path))
     accepted_payload = UploadResponse(
@@ -193,6 +195,20 @@ def _process_upload_sync(filename: str, pdf_bytes: bytes, async_mode: bool):
         status_code=status.HTTP_202_ACCEPTED,
         content=accepted_payload.model_dump(),
     )
+
+
+def _process_upload_sync(filename: str, pdf_bytes: bytes, async_mode: bool):
+    """Persist uploaded PDF bytes and run either synchronous or queued async ingestion."""
+    doc_id = uuid.uuid4().hex
+    pdf_dir = Path(settings.PDF_DIR)
+    pdf_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = pdf_dir / f"{doc_id}.pdf"
+    pdf_path.write_bytes(pdf_bytes)
+
+    should_index_sync = not async_mode and len(pdf_bytes) <= settings.SYNC_UPLOAD_MAX_BYTES
+    if should_index_sync:
+        return _handle_sync_upload(doc_id, filename, pdf_path, pdf_bytes)
+    return _enqueue_async_upload(doc_id, filename, pdf_path)
 
 
 @app.post(
@@ -265,16 +281,34 @@ async def get_document_status(document_id: str) -> DocumentStatusResponse:
     return DocumentStatusResponse(**doc)
 
 
+def _resolve_document_pdf_path(document_id: str) -> Path:
+    """Validate document_id and return a canonical PDF path confined to settings.PDF_DIR."""
+    if not _SAFE_DOCUMENT_ID_RE.fullmatch(document_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid document ID format.",
+        )
+
+    base_dir = os.path.realpath(settings.PDF_DIR)
+    resolved_path = os.path.realpath(os.path.join(base_dir, f"{document_id}.pdf"))
+    if not resolved_path.startswith(base_dir + os.sep):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid document file path.",
+        )
+    return Path(resolved_path)
+
+
 @app.get("/api/documents/{document_id}/file", tags=["Documents"])
 async def get_document_file(document_id: str) -> FileResponse:
     """Stream the original uploaded PDF file from disk."""
+    pdf_path = _resolve_document_pdf_path(document_id)
     doc = db_service.get_document(document_id)
     if doc is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Document '{document_id}' not found.",
         )
-    pdf_path = Path(settings.PDF_DIR) / f"{document_id}.pdf"
     if not pdf_path.exists():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -290,6 +324,7 @@ async def get_document_file(document_id: str) -> FileResponse:
 @app.delete("/api/documents/{document_id}", tags=["Documents"])
 def delete_document(document_id: str) -> Dict[str, Any]:
     """Delete a document, cancelling any active ingestion, its chunks, and its PDF file."""
+    pdf_path = _resolve_document_pdf_path(document_id)
     doc = db_service.get_document(document_id)
     if doc is None:
         raise HTTPException(
@@ -297,15 +332,14 @@ def delete_document(document_id: str) -> Dict[str, Any]:
             detail=f"Document '{document_id}' not found.",
         )
 
-    finished = ingestion_service.cancel_document(document_id, timeout=2.0)
-    if not finished:
+    cancel_completed = ingestion_service.cancel_document(document_id, timeout=2.0)
+    if not cancel_completed:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Document '{document_id}' is currently cancelling active ingestion. Please retry shortly.",
         )
 
     document_store.delete_document(document_id)
-    pdf_path = Path(settings.PDF_DIR) / f"{document_id}.pdf"
     pdf_path.unlink(missing_ok=True)
     return {"deleted": True, "document_id": document_id}
 
@@ -408,7 +442,86 @@ def _persist_turn(
     db_service.add_message(conversation_id, "assistant", answer, sources=sources)
 
 
-def _prepare_ask_context(payload: AskRequest) -> Dict[str, Any]:
+@dataclass
+class _AskContext:
+    """Prepared state shared between `/api/ask` and `/api/ask/stream`."""
+
+    conversation_id: str
+    cleaned_question: str
+    search_query: str
+    query_vector: np.ndarray
+    scope_key: str
+    history: List[Dict[str, Any]]
+    sources: List[Dict[str, Any]]
+    chunks: List[Dict[str, Any]]
+    is_cached: bool = False
+    is_fallback: bool = False
+    answer: Optional[str] = None
+
+
+def _get_or_create_conversation(
+    requested_conversation_id: Optional[str],
+    question: str,
+    scope_key: str,
+) -> tuple[str, List[Dict[str, Any]]]:
+    """Load recent history for an existing conversation, or create a new one."""
+    title = question[:60]
+    if requested_conversation_id:
+        if db_service.get_conversation(requested_conversation_id) is not None:
+            history = db_service.get_messages(requested_conversation_id, limit=10)
+            return requested_conversation_id, history
+        conversation_id = requested_conversation_id
+    else:
+        conversation_id = uuid.uuid4().hex
+
+    db_service.create_conversation(
+        conversation_id=conversation_id,
+        title=title,
+        document_scope=scope_key,
+    )
+    return conversation_id, []
+
+
+def _prepend_overview_summaries(
+    retrieved_chunks: List[Dict[str, Any]],
+    target_ids: List[str],
+    top_k: int,
+) -> List[Dict[str, Any]]:
+    """Prepend extractive section summaries so overview queries cover the whole PDF."""
+    summary_cap = max(top_k, 4)
+    combined_cap = max(top_k, 6)
+    summaries = db_service.get_section_summaries(document_ids=target_ids, limit=summary_cap)
+    summary_chunks = [
+        {
+            "page": int(summary_row["start_page"]),
+            "snippet": summary_row["summary"],
+            "score": 1.0,
+            "document_id": summary_row["document_id"],
+            "file_name": summary_row["file_name"],
+        }
+        for summary_row in summaries
+        if summary_row.get("summary")
+    ][:summary_cap]
+    if not summary_chunks:
+        return retrieved_chunks
+    return (summary_chunks + retrieved_chunks)[:combined_cap]
+
+
+def _save_answer_and_cache(context: _AskContext, answer_text: str) -> None:
+    """Persist the completed Q&A turn and store it in the semantic cache."""
+    _persist_turn(
+        context.conversation_id, context.cleaned_question, answer_text, context.sources
+    )
+    semantic_cache.set_cached_answer(
+        scope_key=context.scope_key,
+        query_text=context.search_query,
+        query_vector=context.query_vector,
+        answer=answer_text,
+        sources=context.sources,
+    )
+
+
+def _prepare_ask_context(payload: AskRequest) -> _AskContext:
     """Resolve documents, conversation history, semantic cache, and retrieved chunks."""
     cleaned_question = payload.question.strip()
     if not cleaned_question:
@@ -419,59 +532,42 @@ def _prepare_ask_context(payload: AskRequest) -> Dict[str, Any]:
 
     target_ids = _resolve_target_document_ids(payload)
     scope_key = semantic_cache.make_scope_key(target_ids)
-
-    if payload.conversation_id:
-        conversation_id = payload.conversation_id
-        if db_service.get_conversation(conversation_id) is None:
-            db_service.create_conversation(
-                conversation_id=conversation_id,
-                title=cleaned_question[:60],
-                document_scope=scope_key,
-            )
-            history: List[Dict[str, Any]] = []
-        else:
-            history = db_service.get_messages(conversation_id, limit=10)
-    else:
-        conversation_id = uuid.uuid4().hex
-        db_service.create_conversation(
-            conversation_id=conversation_id,
-            title=cleaned_question[:60],
-            document_scope=scope_key,
-        )
-        history = []
+    conversation_id, history = _get_or_create_conversation(
+        payload.conversation_id, cleaned_question, scope_key
+    )
 
     search_query = (
         llm_service.rewrite_query(cleaned_question, history) if history else cleaned_question
     )
-
     try:
         query_vector = embedding_service.encode_query(search_query)
-    except Exception as e:
+    except Exception as error:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to encode question into embedding vector: {str(e)}",
+            detail=f"Failed to encode question into embedding vector: {error}",
         )
 
+    # Check semantic cache before running retrieval or calling the LLM.
     cached_hit = semantic_cache.get_cached_answer(scope_key, query_vector)
     if cached_hit is not None:
         cached_sources = cached_hit.get("sources") or []
         _persist_turn(conversation_id, cleaned_question, cached_hit["answer"], cached_sources)
-        return {
-            "conversation_id": conversation_id,
-            "cleaned_question": cleaned_question,
-            "search_query": search_query,
-            "query_vector": query_vector,
-            "scope_key": scope_key,
-            "history": history,
-            "cached": True,
-            "fallback": False,
-            "answer": cached_hit["answer"],
-            "sources": cached_sources,
-            "chunks": [],
-        }
+        return _AskContext(
+            conversation_id=conversation_id,
+            cleaned_question=cleaned_question,
+            search_query=search_query,
+            query_vector=query_vector,
+            scope_key=scope_key,
+            history=history,
+            sources=cached_sources,
+            chunks=[],
+            is_cached=True,
+            answer=cached_hit["answer"],
+        )
 
     top_k = payload.top_k or settings.DEFAULT_TOP_K
     is_overview = _is_overview_query(cleaned_question)
+    # Overview queries bypass the relevance threshold so broad summaries never miss chunks.
     threshold = -1.0 if is_overview else settings.RELEVANCE_THRESHOLD
 
     try:
@@ -483,104 +579,75 @@ def _prepare_ask_context(payload: AskRequest) -> Dict[str, Any]:
             threshold=threshold,
             document_ids=target_ids,
         )
-    except Exception as e:
+    except Exception as error:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Retrieval error: {str(e)}",
+            detail=f"Retrieval error: {error}",
         )
 
     if is_overview:
-        summary_cap = max(top_k, 4)
-        combined_cap = max(top_k, 6)
-        summaries = db_service.get_section_summaries(
-            document_ids=target_ids, limit=summary_cap
-        )
-        summary_chunks = [
-            {
-                "page": int(s["start_page"]),
-                "snippet": s["summary"],
-                "score": 1.0,
-                "document_id": s["document_id"],
-                "file_name": s["file_name"],
-            }
-            for s in summaries
-            if s.get("summary")
-        ][:summary_cap]
-        if summary_chunks:
-            retrieved_chunks = (summary_chunks + retrieved_chunks)[:combined_cap]
+        retrieved_chunks = _prepend_overview_summaries(retrieved_chunks, target_ids, top_k)
 
     if not retrieved_chunks:
         _persist_turn(conversation_id, cleaned_question, _FALLBACK_NOT_FOUND, [])
-        return {
-            "conversation_id": conversation_id,
-            "cleaned_question": cleaned_question,
-            "search_query": search_query,
-            "query_vector": query_vector,
-            "scope_key": scope_key,
-            "history": history,
-            "cached": False,
-            "fallback": True,
-            "answer": _FALLBACK_NOT_FOUND,
-            "sources": [],
-            "chunks": [],
-        }
+        return _AskContext(
+            conversation_id=conversation_id,
+            cleaned_question=cleaned_question,
+            search_query=search_query,
+            query_vector=query_vector,
+            scope_key=scope_key,
+            history=history,
+            sources=[],
+            chunks=[],
+            is_fallback=True,
+            answer=_FALLBACK_NOT_FOUND,
+        )
 
-    return {
-        "conversation_id": conversation_id,
-        "cleaned_question": cleaned_question,
-        "search_query": search_query,
-        "query_vector": query_vector,
-        "scope_key": scope_key,
-        "history": history,
-        "cached": False,
-        "fallback": False,
-        "answer": None,
-        "sources": _serialize_sources(retrieved_chunks),
-        "chunks": retrieved_chunks,
-    }
+    return _AskContext(
+        conversation_id=conversation_id,
+        cleaned_question=cleaned_question,
+        search_query=search_query,
+        query_vector=query_vector,
+        scope_key=scope_key,
+        history=history,
+        sources=_serialize_sources(retrieved_chunks),
+        chunks=retrieved_chunks,
+    )
 
 
 @app.post("/api/ask", response_model=AskResponse, tags=["RAG Operations"])
 def ask_question(payload: AskRequest) -> AskResponse:
     """Search document chunks, check semantic cache, and return a grounded answer."""
-    ctx = _prepare_ask_context(payload)
-    if ctx["cached"] or ctx["fallback"]:
+    context = _prepare_ask_context(payload)
+    if context.is_cached or context.is_fallback:
         return AskResponse(
-            answer=ctx["answer"],
-            sources=[SourceReference(**s) for s in ctx["sources"]],
-            conversation_id=ctx["conversation_id"],
-            cached=ctx["cached"],
+            answer=context.answer or _FALLBACK_NOT_FOUND,
+            sources=[SourceReference(**source) for source in context.sources],
+            conversation_id=context.conversation_id,
+            cached=context.is_cached,
         )
 
     try:
         answer_text = llm_service.generate_answer(
-            question=ctx["cleaned_question"],
-            context_chunks=ctx["chunks"],
-            history=ctx["history"] or None,
+            question=context.cleaned_question,
+            context_chunks=context.chunks,
+            history=context.history or None,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
-    except RuntimeError as e:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
-    except Exception as e:
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(error))
+    except RuntimeError as error:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(error))
+    except Exception as error:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"LLM synthesis failed: {str(e)}",
+            detail=f"LLM synthesis failed: {error}",
         )
 
-    _persist_turn(ctx["conversation_id"], ctx["cleaned_question"], answer_text, ctx["sources"])
-    semantic_cache.set_cached_answer(
-        scope_key=ctx["scope_key"],
-        query_text=ctx["search_query"],
-        query_vector=ctx["query_vector"],
-        answer=answer_text,
-        sources=ctx["sources"],
-    )
-
+    _save_answer_and_cache(context, answer_text)
     return AskResponse(
         answer=answer_text,
-        sources=[SourceReference(**s) for s in ctx["sources"]],
-        conversation_id=ctx["conversation_id"],
+        sources=[SourceReference(**source) for source in context.sources],
+        conversation_id=context.conversation_id,
         cached=False,
     )
 
@@ -588,31 +655,29 @@ def ask_question(payload: AskRequest) -> AskResponse:
 @app.post("/api/ask/stream", tags=["RAG Operations"])
 async def ask_question_stream(payload: AskRequest) -> StreamingResponse:
     """Stream grounded answer tokens over Server-Sent Events (SSE)."""
-    ctx = await run_in_threadpool(_prepare_ask_context, payload)
-    conversation_id = ctx["conversation_id"]
-    sources = ctx["sources"]
+    context = await run_in_threadpool(_prepare_ask_context, payload)
 
     def event_generator() -> Iterator[str]:
         yield _sse_event(
             "meta",
             {
-                "conversation_id": conversation_id,
-                "sources": sources,
-                "cached": ctx["cached"],
+                "conversation_id": context.conversation_id,
+                "sources": context.sources,
+                "cached": context.is_cached,
             },
         )
 
-        if ctx["cached"] or ctx["fallback"]:
-            answer_text = ctx["answer"]
+        if context.is_cached or context.is_fallback:
+            answer_text = context.answer or ""
             if answer_text:
                 yield _sse_event("token", {"text": answer_text})
             yield _sse_event(
                 "done",
                 {
                     "answer": answer_text,
-                    "sources": sources,
-                    "conversation_id": conversation_id,
-                    "cached": ctx["cached"],
+                    "sources": context.sources,
+                    "conversation_id": context.conversation_id,
+                    "cached": context.is_cached,
                 },
             )
             return
@@ -620,34 +685,27 @@ async def ask_question_stream(payload: AskRequest) -> StreamingResponse:
         answer_parts: List[str] = []
         try:
             for chunk_text in llm_service.stream_answer(
-                question=ctx["cleaned_question"],
-                context_chunks=ctx["chunks"],
-                history=ctx["history"] or None,
+                question=context.cleaned_question,
+                context_chunks=context.chunks,
+                history=context.history or None,
             ):
                 if chunk_text:
                     answer_parts.append(chunk_text)
                     yield _sse_event("token", {"text": chunk_text})
 
             full_answer = "".join(answer_parts).strip() or _FALLBACK_NOT_FOUND
-            _persist_turn(conversation_id, ctx["cleaned_question"], full_answer, sources)
-            semantic_cache.set_cached_answer(
-                scope_key=ctx["scope_key"],
-                query_text=ctx["search_query"],
-                query_vector=ctx["query_vector"],
-                answer=full_answer,
-                sources=sources,
-            )
+            _save_answer_and_cache(context, full_answer)
             yield _sse_event(
                 "done",
                 {
                     "answer": full_answer,
-                    "sources": sources,
-                    "conversation_id": conversation_id,
+                    "sources": context.sources,
+                    "conversation_id": context.conversation_id,
                     "cached": False,
                 },
             )
-        except Exception as exc:
-            yield _sse_event("error", {"detail": str(exc)})
+        except Exception as error:
+            yield _sse_event("error", {"detail": str(error)})
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
